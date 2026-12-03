@@ -494,8 +494,8 @@ private:
   std::uint32_t ubatch_ = kDefaultPrefillRows;
   bool approx_prefill_far_near_ = false;
   int prefill_far_query_rows_ = 128;
-  bool prefill_carry_softmax_ = false;
-  bool prefill_carry_far_loop_ = false;
+  bool prefill_carry_softmax_ = true;
+  bool prefill_carry_far_loop_ = true;
   bool prefill_final_live_rows_ = false;
   Tap tap_;
   std::vector<int> tap_visits_;

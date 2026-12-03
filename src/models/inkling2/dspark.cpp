@@ -118,7 +118,7 @@ struct Drafter::Impl {
   // largest markov_w1 norms (the Loom package's choice), as a Q8_0 copy.
   static constexpr int kDefaultHeadRows = 65536;
   static constexpr int kReducedHeadRows = 32768;
-  int head_rows = kDefaultHeadRows;
+  int head_rows = kReducedHeadRows;
   void* head = nullptr;
   int* head_ids = nullptr;
   std::vector<int> head_ids_host;
@@ -335,7 +335,9 @@ std::unique_ptr<Drafter> Drafter::Open(const std::string& path,
       const std::string_view option(value);
       if (option == "32768")
         impl->head_rows = Impl::kReducedHeadRows;
-      else if (option != "65536")
+      else if (option == "65536")
+        impl->head_rows = Impl::kDefaultHeadRows;
+      else
         throw std::invalid_argument(
             "GUFO_INKLING2_DSPARK_HEAD_ROWS must be 65536 or 32768");
     }

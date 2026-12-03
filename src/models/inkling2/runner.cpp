@@ -757,7 +757,7 @@ public:
     auto context = std::make_shared<Inkling2PromptContext>();
     static const bool edit_copy_enabled = [] {
       const char* value = std::getenv("GUFO_INKLING2_EDIT_COPY");
-      return value != nullptr && std::string_view(value) == "on";
+      return value == nullptr || std::string_view(value) == "on";
     }();
     const bool prepare_edit_copy = edit_copy_enabled && max_draft_ > 0 && IsPromptCopyEnabled();
     const bool single_edit_input = request.messages.size() == 1 &&
@@ -786,7 +786,7 @@ public:
         static const bool edit_handoff_at_seam =
             IsCacheOptionEnabled("GUFO_INKLING2_EDIT_COPY_HANDOFF", false);
         static const bool edit_early_handoff =
-            IsCacheOptionEnabled("GUFO_INKLING2_EDIT_COPY_EARLY_HANDOFF", false);
+            IsCacheOptionEnabled("GUFO_INKLING2_EDIT_COPY_EARLY_HANDOFF", true);
         context->edit_handoff_at_seam = edit_handoff_at_seam;
         context->edit_early_handoff = edit_early_handoff;
         if (edit_handoff_at_seam || edit_early_handoff || IsEditCopyBoundaryWidthEnabled())
@@ -1701,7 +1701,7 @@ public:
     }
     static const CopyRamp ramp = [] {
       const char* value = std::getenv("GUFO_INKLING2_COPY_RAMP");
-      const std::string_view option = value ? value : "";
+      const std::string_view option = value ? value : "step48";
       if (option == "fast") return CopyRamp::kFast;
       if (option == "step32") return CopyRamp::kStep32;
       if (option == "step48") return CopyRamp::kStep48;
@@ -1739,7 +1739,7 @@ public:
     // 長い一致は複写だけで提案し、短い一致には独立した DSpark の確認を使う。
     static const std::string_view copy_agreement = [] {
       const char* value = std::getenv("GUFO_INKLING2_COPY_AGREE");
-      return std::string_view(value ? value : "");
+      return std::string_view(value ? value : "long");
     }();
     const bool long_copy = copy_agreement == "on" || copy_agreement == "long";
     const bool short_copy = copy_agreement == "on" || copy_agreement == "short";
@@ -1763,7 +1763,7 @@ public:
     std::size_t periodic_rows = 0;
     static const bool extend_periodic_copy = [] {
       const char* value = std::getenv("GUFO_INKLING2_COPY_PERIODIC");
-      return value != nullptr && std::string_view(value) == "on";
+      return value == nullptr || std::string_view(value) == "on";
     }();
     const bool edit_ready = !sampled && st.prompt &&
                             !st.prompt->edit_copy_tokens.empty() &&
@@ -2157,7 +2157,7 @@ public:
     static const bool early_pause =
         IsCacheOptionEnabled("GUFO_INKLING2_DSPARK_EARLY_PAUSE", false);
     static const bool joint_enabled =
-        IsCacheOptionEnabled("GUFO_INKLING2_DSPARK_JOINT_CONTROL", false);
+        IsCacheOptionEnabled("GUFO_INKLING2_DSPARK_JOINT_CONTROL", true);
     const bool joint = greedy && joint_enabled;
     static const bool phase_draft_enabled =
         IsCacheOptionEnabled("GUFO_INKLING2_DSPARK_PHASE_CAP", false);
@@ -3680,7 +3680,7 @@ std::shared_ptr<ext::TextModelRunner> CreateInkling2TextRunner(
     const bool uses_drafter = dspark || dflash2_path != nullptr;
     const auto fixed_draft_cap = ConfiguredDsparkDraftCap();
     const bool cost_width = IsDsparkCostWidthEnabled();
-    const bool joint = IsCacheOptionEnabled("GUFO_INKLING2_DSPARK_JOINT_CONTROL", false);
+    const bool joint = IsCacheOptionEnabled("GUFO_INKLING2_DSPARK_JOINT_CONTROL", true);
     if ((fixed_draft_cap || cost_width) && !uses_drafter)
       throw std::invalid_argument("draft-cap and cost-width modes require a drafter");
     if (cost_width && (!joint || fixed_draft_cap || IsAdaptiveSparseEnabled()))

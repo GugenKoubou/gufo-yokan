@@ -112,7 +112,7 @@ def main() -> int:
                         help="Chat Completions URL of the gufo server")
     parser.add_argument("--model", required=True)
     parser.add_argument("--append-only-history", action=argparse.BooleanOptionalAction,
-                        default=os.environ.get("GUFO_AGENT_APPEND_ONLY_HISTORY") == "1",
+                        default=os.environ.get("GUFO_AGENT_APPEND_ONLY_HISTORY", "1") == "1",
                         help="Enable local /search without rewriting conversation history")
     args = parser.parse_args()
     history = Conversation(index_history=args.append_only_history)

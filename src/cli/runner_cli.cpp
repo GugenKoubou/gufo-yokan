@@ -1,10 +1,12 @@
 #include "src/cli/runner_cli.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/cli/serve/text_generation_backend.hpp"
@@ -234,6 +236,13 @@ int RunRunnerBench(const ext::TextBenchOptions& opt,
       return text;
     };
     std::cout << "| model | test | t/s |\n|---|---|---|\n";
+    const char* trace_option = std::getenv("GUFO_BENCH_SAMPLE_TRACE");
+    const bool trace_samples = trace_option != nullptr &&
+                               std::string_view(trace_option) == "1";
+    if (trace_option != nullptr && !trace_samples &&
+        std::string_view(trace_option) != "0" &&
+        std::string_view(trace_option) != "off")
+      throw std::invalid_argument("GUFO_BENCH_SAMPLE_TRACE must be 1, 0 or off");
     for (const auto n_prompt : opt.n_prompts) {
       for (const auto n_gen : opt.n_gens) {
         const std::string prompt = prompt_of(n_prompt);
@@ -245,6 +254,17 @@ int RunRunnerBench(const ext::TextBenchOptions& opt,
               /*ignore_eos=*/true, "bench", {}, false, /*cache_prompt=*/false,
               /*cache_persist=*/false);
           const auto result = request->Wait();
+          if (trace_samples) {
+            const double prefill_tps = result.prefill_ms > 0
+                ? result.prompt_tokens / (result.prefill_ms / 1000) : 0.0;
+            const double decode_tps = result.completion_tokens > 1 && result.decode_ms > 0
+                ? (result.completion_tokens - 1) / (result.decode_ms / 1000) : 0.0;
+            std::cerr << "bench_sample rep=" << rep
+                      << " prompt_tokens=" << result.prompt_tokens
+                      << " completion_tokens=" << result.completion_tokens
+                      << " prefill_tok_s=" << prefill_tps
+                      << " decode_tok_s=" << decode_tps << '\n';
+          }
           if (result.prefill_ms > 0)
             prefill.push_back(result.prompt_tokens /
                               (result.prefill_ms / 1000));

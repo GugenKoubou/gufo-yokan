@@ -1509,7 +1509,7 @@ bool RunLoopHeadTrainingTrace(Engine& engine,
     return false;
   }
   const char* rows_option = std::getenv("GUFO_INKLING2_DSPARK_HEAD_ROWS");
-  if (rows_option == nullptr || std::string_view(rows_option) != "32768") {
+  if (rows_option != nullptr && std::string_view(rows_option) != "32768") {
     std::fprintf(stderr,
                  "loop-head training trace requires "
                  "GUFO_INKLING2_DSPARK_HEAD_ROWS=32768\n");

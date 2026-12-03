@@ -68,7 +68,7 @@ constexpr int kNarrowAttentionMaxRows = 8;
 
 NarrowAttentionMode ParseNarrowAttentionMode(const char* raw) {
   if (raw == nullptr)
-    return NarrowAttentionMode::kOff;
+    return NarrowAttentionMode::kVerify3And8;
   const std::string_view option(raw);
   if (option == "1")
     return NarrowAttentionMode::kAll;
@@ -374,9 +374,9 @@ struct Engine::Impl {
   bool w3x_shared_quant = false;
   bool w3x_expert_wmma = false;
   W3xNibbleMode w3x_nibble_mode = W3xNibbleMode::kOff;
-  fs::MoeGuWeightMode prefill_moe_gu_weight_mode = fs::MoeGuWeightMode::kOff;
+  fs::MoeGuWeightMode prefill_moe_gu_weight_mode = fs::MoeGuWeightMode::kQuantLds;
   unsigned prefill_moe_gu_tuning = 0;
-  int prefill_moe_gu_weight_layer = -1;
+  int prefill_moe_gu_weight_layer = 6;
   std::vector<int> prefill_moe_packed_layers;
   bool approx_prefill_moe_p4_gate_up = false;
   bool approx_prefill_moe_p4_down = false;
@@ -578,7 +578,7 @@ struct Engine::Impl {
   bool ifcache_verify_cross_pass_projection = false;
   std::size_t cross_pass_projection_steps = 0;
   bool ifcache_projection_tile_pair = false;
-  bool ifcache_projection_register_reduce = false;
+  bool ifcache_projection_register_reduce = true;
   NarrowProjectionMode ifcache_narrow_projection = NarrowProjectionMode::kOff;
   bool ifcache_verify_q8_split_quant = false;
   std::size_t q8_split_quant_builds = 0;
@@ -591,9 +591,9 @@ struct Engine::Impl {
   static constexpr int kFourGroupVerifyAttentionChunk = 20;
   static constexpr int kFiveGroupVerifyAttentionChunk = 25;
   static constexpr int kSixGroupVerifyAttentionChunk = 30;
-  int verify_attention_chunk = kChunk;
+  int verify_attention_chunk = kFiveGroupVerifyAttentionChunk;
   bool adaptive_verify_attention_chunk = false;
-  bool ifcache_verify_attn_chunk_batch = false;
+  bool ifcache_verify_attn_chunk_batch = true;
   int ifcache_verify_attn_l2_stripe = 0;
   bool ifcache_verify_attn_tight_split_grid = false;
   bool ifcache_verify_attn_grid_budget = false;
@@ -607,7 +607,7 @@ struct Engine::Impl {
   std::size_t dense_int8_qk_decode_steps = 0;
   std::size_t dense_int8_qk_verify_steps = 0;
   bool ifcache_verify_narrow_moe = false;
-  bool ifcache_verify_wide_attn_tile_order = false;
+  bool ifcache_verify_wide_attn_tile_order = true;
   bool ifcache_verify_history_depth_bands = false;
   int verify_history_band = 0;
   std::array<std::size_t, 4> verify_history_band_steps{};
@@ -655,14 +655,14 @@ struct Engine::Impl {
   bool ifcache_verify_kv_share_64 = false;
   bool ifcache_spill_attention = true;
   bool ifcache_kv_prep_pair_reduce = false;
-  bool ifcache_spill_prefill = false;
+  bool ifcache_spill_prefill = true;
   bool ifcache_prefill_pv_pack_db = false;
   int ifcache_prefill_kv_query_group = 0;
-  bool ifcache_prefill_far_v_pack = false;
+  bool ifcache_prefill_far_v_pack = true;
   bool retain_prefill_v_tiles = false;
-  bool ifcache_prefill_far_v_compact = false;
+  bool ifcache_prefill_far_v_compact = true;
   std::array<int, 48>* compact_v_prefix = nullptr;
-  bool ifcache_prefill_far_v_segment = false;
+  bool ifcache_prefill_far_v_segment = true;
   int ifcache_prefill_far_qk_mode = 0;
   int ifcache_prefill_far_pv_mode = 0;
   bool ifcache_prefill_far_v_fused_write = false;
@@ -681,7 +681,7 @@ struct Engine::Impl {
   bool ifcache_ctl_compact = true;
   bool ifcache_decode_qkv_mix_fused = false;
   bool ifcache_decode_qkv_mix_pair_waves = false;
-  fs::AttnArgs verify_attention_options{.attn_history_split = true};
+  fs::AttnArgs verify_attention_options{.attn_history_split = true, .skip_empty_splits = true};
   fs::DenseKvFormat dense_kv_format = fs::DenseKvFormat::kOff;
   bool full_kv_e4m3 = false;
   int e4m3_text_copy_min_rows = 0;
@@ -751,15 +751,15 @@ struct Engine::Impl {
   int ifcache_moe_group_rows = kGroupedVerifyRows;
   bool ifcache_moe_route_parallel_prefix = false;
   bool ifcache_prefill_moe_expert_tail = false;
-  bool ifcache_prefill_moe_live_dispatch = false;
+  bool ifcache_prefill_moe_live_dispatch = true;
   bool prefill_moe_live_dispatch_logged = false;
   bool prefill_moe_live_dispatch_suffix_logged = false;
   bool ifcache_prefill_moe_expert_batch = false;
-  bool ifcache_prefill_moe_act_tile = false;
-  int ifcache_moe_gu_quant_min_rows = 0;
+  bool ifcache_prefill_moe_act_tile = true;
+  int ifcache_moe_gu_quant_min_rows = 64;
   bool ifcache_moe_gu_dense_groups = false;
   bool ifcache_moe_down_act_tile = false;
-  int ifcache_moe_gu_quant_mode = 1;
+  int ifcache_moe_gu_quant_mode = 2;
   int ifcache_moe_gu_quant_min_saved_pct = 30;
   int ifcache_head_mma_rows = kMmaHeadRows;
 
@@ -1038,7 +1038,7 @@ struct Engine::Impl {
       return batch.row_counts == nullptr ? 1 : batch.row_counts[session];
     };
     static const bool gather_enabled =
-        IsCacheOptionEnabled("GUFO_INKLING2_MEM_SLOT_TABLE_GATHER", false);
+        IsCacheOptionEnabled("GUFO_INKLING2_MEM_SLOT_TABLE_GATHER", true);
     int copies = 0;
     if (slot_gather_by_copy_count && batch.session_count > 1)
       for (int g = 0; g < batch.session_count; ++g)
@@ -4559,7 +4559,7 @@ struct Engine::Impl {
 
   static bool IsConvCommitBatchEnabled() {
     static const bool enabled =
-        IsCacheOptionEnabled("GUFO_INKLING2_MEM_VERIFY_CONV_COMMIT_BATCH", false);
+        IsCacheOptionEnabled("GUFO_INKLING2_MEM_VERIFY_CONV_COMMIT_BATCH", true);
     return enabled;
   }
 
@@ -5098,11 +5098,14 @@ std::unique_ptr<Engine> Engine::Create(
     set_bool_option("GUFO_INKLING2_IFCACHE_PREFILL_FAR_NEAR_CARRY",
                     e->prefill_carry_softmax_);
     constexpr char kCarryFarLoop[] = "GUFO_INKLING2_IFCACHE_PREFILL_CARRY_FAR_LOOP";
+    e->prefill_carry_far_loop_ = e->prefill_carry_softmax_;
     set_bool_option(kCarryFarLoop, e->prefill_carry_far_loop_);
     if (e->prefill_carry_far_loop_ && !e->prefill_carry_softmax_)
       throw std::invalid_argument(std::string(kCarryFarLoop) +
                                   " requires GUFO_INKLING2_IFCACHE_PREFILL_FAR_NEAR_CARRY=1");
     constexpr char kPrefillFarVPack[] = "GUFO_INKLING2_IFCACHE_PREFILL_FAR_V_PACK";
+    e->impl_->ifcache_prefill_far_v_pack =
+        e->prefill_carry_far_loop_ && e->impl_->ifcache_spill_prefill;
     set_bool_option(kPrefillFarVPack, e->impl_->ifcache_prefill_far_v_pack);
     set_bool_option("GUFO_INKLING2_IFCACHE_PREFILL_RETAIN_V_TILES",
                     e->impl_->retain_prefill_v_tiles);
@@ -5112,6 +5115,7 @@ std::unique_ptr<Engine> Engine::Create(
                                   " requires PREFILL_CARRY_FAR_LOOP and SPILL_PREFILL");
     constexpr char kFarVSegment[] = "GUFO_INKLING2_IFCACHE_PREFILL_FAR_V_SEGMENT";
     constexpr char kFarVFusedWrite[] = "GUFO_INKLING2_IFCACHE_PREFILL_FAR_V_FUSED_WRITE";
+    e->impl_->ifcache_prefill_far_v_segment = e->impl_->ifcache_prefill_far_v_pack;
     set_bool_option(kFarVSegment, e->impl_->ifcache_prefill_far_v_segment);
     set_bool_option(kFarVFusedWrite, e->impl_->ifcache_prefill_far_v_fused_write);
     if ((e->impl_->ifcache_prefill_far_v_segment ||
@@ -5119,6 +5123,8 @@ std::unique_ptr<Engine> Engine::Create(
         !e->impl_->ifcache_prefill_far_v_pack)
       throw std::invalid_argument("inkling2: far V variants require PREFILL_FAR_V_PACK=1");
     constexpr char kPrefillFarVCompact[] = "GUFO_INKLING2_IFCACHE_PREFILL_FAR_V_COMPACT";
+    e->impl_->ifcache_prefill_far_v_compact = e->impl_->ifcache_prefill_far_v_pack &&
+                                               !e->impl_->ifcache_prefill_far_v_fused_write;
     set_bool_option(kPrefillFarVCompact, e->impl_->ifcache_prefill_far_v_compact);
     if (e->impl_->ifcache_prefill_far_v_compact &&
         (!e->impl_->ifcache_prefill_far_v_pack || e->impl_->ifcache_prefill_far_v_fused_write))
@@ -5716,7 +5722,9 @@ std::unique_ptr<Engine> Engine::Create(
         e->impl_->prefill_moe_gu_weight_mode = fs::MoeGuWeightMode::kQuantDirect;
       else if (mode == "quant-lds")
         e->impl_->prefill_moe_gu_weight_mode = fs::MoeGuWeightMode::kQuantLds;
-      else if (mode != "off")
+      else if (mode == "off")
+        e->impl_->prefill_moe_gu_weight_mode = fs::MoeGuWeightMode::kOff;
+      else
         throw std::invalid_argument(std::string(kMoeGuWeight) +
                                     " requires off, fp16-lds, fp16-direct, quant-direct or quant-lds");
       std::fprintf(stderr, "inkling2: %s=%s\n", kMoeGuWeight, option);
@@ -6013,12 +6021,14 @@ std::unique_ptr<Engine> Engine::Create(
         e->impl_->verify_attention_chunk = Impl::kFiveGroupVerifyAttentionChunk;
       else if (std::string_view(option) == "30")
         e->impl_->verify_attention_chunk = Impl::kSixGroupVerifyAttentionChunk;
-      else if (std::string_view(option) != "8")
+      else if (std::string_view(option) == "8")
+        e->impl_->verify_attention_chunk = Impl::kChunk;
+      else
         throw std::runtime_error(
             "inkling2: invalid GUFO_INKLING2_VERIFY_ATTENTION_CHUNK; use 8, 10, 15, 20, 25 or 30");
     }
     e->impl_->adaptive_verify_attention_chunk = IsCacheOptionEnabled(
-        "GUFO_INKLING2_IFCACHE_VERIFY_CHUNK_ADAPTIVE", false);
+        "GUFO_INKLING2_IFCACHE_VERIFY_CHUNK_ADAPTIVE", true);
     std::fprintf(stderr, "inkling2: verify_attention_chunk=%d adaptive=%s\n",
                  e->impl_->verify_attention_chunk,
                  e->impl_->adaptive_verify_attention_chunk ? "on" : "off");
