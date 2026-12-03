@@ -24,6 +24,7 @@
 //    byte.
 // Exit 0 on success, 1 on a mismatch, 77 (skip) without a model.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -34,10 +35,13 @@
 #include <memory>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "src/models/inkling2/engine.hpp"
+#include "src/models/inkling2/expert_w3x_format.hpp"
+#include "src/models/inkling2/hip/fast.hpp"
 #include "src/models/inkling2/text/chat_template.hpp"
 #include "src/models/inkling2/text/tokenizer.hpp"
 
@@ -48,9 +52,342 @@ std::int32_t Argmax(std::span<const float> l) {
   return static_cast<std::int32_t>(std::max_element(l.begin(), l.end()) -
                                    l.begin());
 }
+
+// ログの発動率に頼らず、同じ起動に行列経路とベクトル経路が混在する
+// expert分布を作る。閾値前後に加えて32行でLDSの再利用も検査する。
+int VerifyMixedMoeDispatch(bool w3_oracle) {
+  namespace fs = gufo::models::inkling2::fast;
+  namespace w3 = gufo::models::inkling2::w3x;
+  constexpr int kWidth = 32, kHidden = 2304, kFf = 1152, kTop = 8;
+  constexpr int kPairs = kWidth * kTop, kUnit = 64, kNvBytes = 36;
+  constexpr std::array<int, 5> counts{1, 15, 16, 17, 32};
+  constexpr int kExperts = counts.size();
+  const auto check = [](hipError_t status) {
+    if (status != hipSuccess)
+      throw std::runtime_error(hipGetErrorString(status));
+  };
+  const auto release = [](void* p) { (void)hipFree(p); };
+  std::vector<std::unique_ptr<void, decltype(release)>> allocations;
+  const auto allocate = [&]<class T>(std::size_t count) {
+    void* p = nullptr;
+    check(hipMalloc(&p, count * sizeof(T)));
+    allocations.emplace_back(p, release);
+    return static_cast<T*>(p);
+  };
+  const auto upload = [&]<class T>(const std::vector<T>& source) {
+    auto* p = allocate.template operator()<T>(source.size());
+    check(hipMemcpy(p, source.data(), source.size() * sizeof(T), hipMemcpyHostToDevice));
+    return p;
+  };
+  std::vector<int> ids(kPairs, -1);
+  std::vector<float> routes(kPairs), input(kWidth * kHidden);
+  for (int row = 0; row < kWidth; ++row) {
+    for (int expert = 0; expert < kExperts; ++expert) {
+      if (row >= counts[expert])
+        continue;
+      const int pair = row * kTop + expert;
+      ids[pair] = expert;
+      routes[pair] = static_cast<float>(expert + 1) / 16.f;
+    }
+  }
+  std::uint32_t random = 1;
+  const auto next = [&] {
+    random = 1664525u * random + 1013904223u;
+    return random >> 24;
+  };
+  for (float& x : input)
+    x = static_cast<float>(static_cast<int>(next()) - 128) / 32.f;
+  const auto weights = [&](int rows, int channels) {
+    std::vector<std::uint8_t> packed(kExperts * rows * channels / kUnit * kNvBytes);
+    if (!w3_oracle) {
+      for (std::size_t i = 0; i < packed.size(); ++i) {
+        const auto r = next();
+        packed[i] = static_cast<std::uint8_t>(i % kNvBytes < 4 ? 0x18 + r % 12 : r);
+      }
+      return std::pair{upload(packed), static_cast<std::uint8_t*>(nullptr)};
+    }
+    const int units = channels / kUnit;
+    const int w3_stride = w3::RowBytes(channels);
+    std::vector<std::uint8_t> w3_rows(kExperts * rows * w3_stride);
+    constexpr std::array kNvfp4IntegerCode{0, 2, 4, 5, 6};
+    for (int row = 0; row < kExperts * rows; ++row) {
+      auto* w3_row = w3_rows.data() + row * w3_stride;
+      for (int unit = 0; unit < units; ++unit) {
+        auto* nv = packed.data() + (row * units + unit) * kNvBytes;
+        const auto raw_scale = next();
+        const auto sign = raw_scale & 0x80u;
+        const auto magnitude = static_cast<std::uint8_t>(0x18 + raw_scale % 12);
+        std::fill_n(nv, 4, magnitude);
+        w3_row[w3::CodeBytes(channels) + unit] = sign | magnitude;
+        // 同じ重みをNVFP4でも符号化する。3-bitの符号付き整数は
+        // いずれもE2M1で表せるため、FP8スケールの符号を吸収できる。
+        for (int i = 0; i < kUnit; ++i) {
+          const unsigned natural_code = next() & 7;
+          const int bit = 3 * i;
+          auto* bits = w3_row + unit * 24 + bit / 8;
+          bits[0] |= static_cast<std::uint8_t>(natural_code << (bit % 8));
+          if (bit % 8 > 5)
+            bits[1] |= static_cast<std::uint8_t>(natural_code >> (8 - bit % 8));
+          const int signed_code = (static_cast<int>(natural_code) - 4) * (sign ? -1 : 1);
+          const int q4 = kNvfp4IntegerCode[std::abs(signed_code)] | (signed_code < 0 ? 8 : 0);
+          nv[4 + (i / 16) * 8 + i % 8] |= static_cast<std::uint8_t>(q4 << ((i % 16) / 8 * 4));
+        }
+      }
+    }
+    return std::pair{upload(packed), upload(w3_rows)};
+  };
+  const auto gate = weights(2 * kFf, kHidden);
+  const auto down = weights(kHidden, kFf);
+  const auto* scale = upload(std::vector<float>{.25f, .5f, .125f, .375f, .75f});
+  const auto* x = upload(input);
+  const auto* ids_d = upload(ids);
+  const auto* weights_d = upload(routes);
+  auto* a = allocate.template operator()<float>(kPairs * kFf);
+  auto* y = allocate.template operator()<float>(kPairs * kHidden);
+  fs::MoeGroups groups{
+      .sorted = allocate.template operator()<int>(kPairs),
+      .ue = allocate.template operator()<int>(128),
+      .ub = allocate.template operator()<int>(128),
+      .un = allocate.template operator()<int>(128),
+      .nd = allocate.template operator()<int>(1),
+      .qx = allocate.template operator()<std::byte>(kPairs * fs::kMoeQuantBytes),
+      .fuse_gate = nullptr,
+      .adaptive_qx = nullptr,
+      .dense_fused_pair = nullptr,
+  };
+  fs::MoeRouteGroup(nullptr, ids_d, kPairs, groups, true, 0, true, false);
+  std::array<int, kExperts> routed{};
+  check(hipMemcpy(routed.data(), groups.un, sizeof(routed), hipMemcpyDeviceToHost));
+  if (routed != counts)
+    throw std::runtime_error("unexpected expert fixture routing");
+  const auto run = [&](bool candidate, bool fuse, bool narrow,
+                       int packed_format, bool compact_mma) {
+    std::vector<float> output(kPairs * kHidden);
+    check(hipMemset(y, 0, output.size() * sizeof(float)));
+    const bool packed_w3 = w3_oracle && candidate;
+    const int fmt = packed_w3 ? packed_format : fs::kFmtNvfp4;
+    const auto* gu = packed_w3 ? gate.second : gate.first;
+    const auto* wd = packed_w3 ? down.second : down.first;
+    if (narrow) {
+      fs::MoeGu(nullptr, fmt, gu, scale, x, ids_d, a, kFf, 4.f, 25.f, 1, true);
+      fs::MoeDownE(nullptr, fmt, wd, scale, a, ids_d, weights_d, y, kHidden, 1, true);
+      check(hipMemcpy(output.data(), y, output.size() * sizeof(float),
+                      hipMemcpyDeviceToHost));
+      return output;
+    }
+    const bool mixed = (!w3_oracle && candidate) || compact_mma;
+    fs::MoeQuantGrouped(nullptr, fmt, x, kWidth, kHidden, groups, nullptr);
+    fs::MoeGuGrouped(nullptr, fmt, gu, scale, groups, kExperts,
+                     a, kFf, 4.f, 25.f, true, true, false, fuse ? 2 : 0, false,
+                     mixed);
+    auto down_groups = groups;
+    if (fuse)
+      down_groups.qx = a;
+    else
+      fs::MoeQuantGrouped(nullptr, fmt, a, kPairs, kFf, down_groups, ids_d);
+    fs::MoeDownGrouped(nullptr, fmt, wd, scale, down_groups, kExperts,
+                       weights_d, y, kHidden, true, true, false, false, mixed);
+    check(hipMemcpy(output.data(), y, output.size() * sizeof(float),
+                    hipMemcpyDeviceToHost));
+    return output;
+  };
+  for (bool fuse : {false, true}) {
+    const auto vector = run(false, fuse, false, fs::kFmtW3x, false);
+    const auto mixed = run(true, fuse, false, fs::kFmtW3x, false);
+    if (!std::all_of(vector.begin(), vector.end(), [](float x) { return std::isfinite(x); }) ||
+        std::memcmp(vector.data(), mixed.data(), mixed.size() * sizeof(float)) != 0) {
+      std::fprintf(stderr, "%s differs from grouped vector (fuse=%d)\n",
+                   w3_oracle ? "W3X" : "expert dispatch", fuse);
+      return 1;
+    }
+  }
+  if (w3_oracle) {
+    const auto nvfp4 = run(false, false, true, fs::kFmtW3x, false);
+    const auto w3x = run(true, false, true, fs::kFmtW3x, false);
+    if (std::memcmp(nvfp4.data(), w3x.data(), w3x.size() * sizeof(float)) != 0) {
+      std::fputs("W3X differs from width-one NVFP4 reference\n", stderr);
+      return 1;
+    }
+    std::puts("W3X: width one and grouped outputs match lossless NVFP4 reference bitwise");
+    groups.mma_slots = kPairs / fs::kMoeExpertMmaRows;
+    groups.mma_groups = allocate.template operator()<int>(1 + groups.mma_slots);
+    for (bool parallel_prefix : {false, true}) {
+      fs::MoeRouteGroup(nullptr, ids_d, kPairs, groups, true, 0, true, parallel_prefix);
+      std::array<int, 4> jobs{};
+      check(hipMemcpy(jobs.data(), groups.mma_groups, sizeof(jobs), hipMemcpyDeviceToHost));
+      constexpr std::array<int, 4> expected_jobs{3, 2, 3, 4};
+      if (jobs != expected_jobs)
+        throw std::runtime_error("unexpected compact MoE WMMA jobs");
+      for (bool fuse : {false, true}) {
+        const auto vector = run(false, fuse, false, fs::kFmtW3x, false);
+        for (const int fmt : {fs::kFmtNvfp4, fs::kFmtW3x, fs::kFmtW3xRegister}) {
+          const auto mma = run(fmt != fs::kFmtNvfp4, fuse, false, fmt, true);
+          if (std::memcmp(vector.data(), mma.data(), mma.size() * sizeof(float)) != 0) {
+            std::fprintf(stderr, "W3X compact WMMA differs (fmt=%d fuse=%d parallel=%d)\n",
+                         fmt, fuse, parallel_prefix);
+            return 1;
+          }
+        }
+      }
+    }
+    // 配列は畳んだexpert番号を返し、元の番号をwave境界に分散させても同じ。
+    constexpr std::array<int, kExperts> spread_experts{0, 31, 32, 63, 127};
+    auto spread_ids = ids;
+    for (int& expert : spread_ids)
+      if (expert >= 0)
+        expert = spread_experts[expert];
+    fs::MoeRouteGroup(nullptr, upload(spread_ids), kPairs, groups, true, 0, true, true);
+    std::array<int, 4> spread_jobs{};
+    check(hipMemcpy(spread_jobs.data(), groups.mma_groups, sizeof(spread_jobs),
+                    hipMemcpyDeviceToHost));
+    if (spread_jobs != std::array<int, 4>{3, 2, 3, 4})
+      throw std::runtime_error("unexpected MoE WMMA jobs across waves");
+    std::puts("W3X: compact WMMA routes 16,17,32 only and preserves vector bits");
+  } else {
+    std::puts("expert dispatch: vector/MMA bitwise match for groups 1,15,16,17,32");
+  }
+  if (w3_oracle) {
+    const fs::MoeGroups quant{.qx = groups.qx};
+    enum class QuantMode { kLocal, kGateUp, kDown, kBoth };
+    struct NarrowRouting {
+      const int* experts;
+      const float* weights;
+      bool pruned;
+    };
+    const NarrowRouting pruned{ids_d, weights_d, true};
+    const auto run_narrow = [&](int width, QuantMode mode, int format,
+                                const void* gate_weights, const void* down_weights,
+                                NarrowRouting route) {
+      const bool gate_quant = mode == QuantMode::kGateUp || mode == QuantMode::kBoth;
+      const bool down_quant = mode == QuantMode::kDown || mode == QuantMode::kBoth;
+      std::vector<float> output(width * kTop * kHidden);
+      const auto bytes = output.size() * sizeof(float);
+      check(hipMemset(y, 0, bytes));
+      if (gate_quant)
+        fs::MoeQuantGrouped(nullptr, format, x, width, kHidden, quant, nullptr);
+      fs::MoeGu(nullptr, format, gate_weights, scale, x, route.experts, a, kFf,
+                4.f, 25.f, width, route.pruned, gate_quant ? quant.qx : nullptr);
+      if (down_quant)
+        fs::MoeQuantGrouped(nullptr, format, a, width * kTop, kFf, quant,
+                            route.pruned ? route.experts : nullptr);
+      fs::MoeDownE(nullptr, format, down_weights, scale, a, route.experts, route.weights,
+                   y, kHidden, width, route.pruned, nullptr, false,
+                   down_quant ? quant.qx : nullptr);
+      check(hipMemcpy(output.data(), y, bytes, hipMemcpyDeviceToHost));
+      return output;
+    };
+    for (int width : {1, 3, 5}) {
+      const auto reference = run_narrow(width, QuantMode::kLocal, fs::kFmtW3x,
+                                        gate.second, down.second, pruned);
+      const auto prequantized = run_narrow(width, QuantMode::kBoth, fs::kFmtW3x,
+                                           gate.second, down.second, pruned);
+      if (std::memcmp(reference.data(), prequantized.data(),
+                      reference.size() * sizeof(float)) != 0) {
+        std::fprintf(stderr, "W3X shared prequantization differs at width %d\n", width);
+        return 1;
+      }
+    }
+    std::puts("W3X: shared prequantization is bitwise equal at widths 1, 3, 5");
+    // 枝刈りを無効にした起動には、全スロットで有効なexpert番号を渡す。
+    std::vector<int> all_ids(kTop);
+    std::vector<float> all_weights(kTop);
+    for (int slot = 0; slot < kTop; ++slot) {
+      all_ids[slot] = slot % kExperts;
+      all_weights[slot] = static_cast<float>(slot + 1) / 16.f;
+    }
+    const NarrowRouting unpruned{upload(all_ids), upload(all_weights), false};
+    for (const auto route : {pruned, unpruned}) {
+      const auto nvfp4 = run_narrow(1, QuantMode::kLocal, fs::kFmtNvfp4,
+                                    gate.first, down.first, route);
+      for (int fmt : {fs::kFmtNvfp4, fs::kFmtNvfp4Register}) {
+        for (auto mode : {QuantMode::kLocal, QuantMode::kGateUp,
+                          QuantMode::kDown, QuantMode::kBoth}) {
+          const auto trial = run_narrow(1, mode, fmt, gate.first, down.first, route);
+          if (std::memcmp(nvfp4.data(), trial.data(), nvfp4.size() * sizeof(float)) != 0) {
+            std::fprintf(stderr, "NVFP4 width-one differs (fmt=%d, quant=%d, pruned=%d)\n",
+                         fmt, static_cast<int>(mode), route.pruned);
+            return 1;
+          }
+        }
+      }
+    }
+    std::puts("NVFP4: width-one quantization and register-decoding variants match bitwise "
+              "with and without pruning");
+
+    constexpr int kRouterExperts = 128;
+    constexpr std::size_t kGateQuantBytes = 2 * fs::kMoeQuantBytes;
+    std::vector<float> router_weights(kRouterExperts * kHidden);
+    std::vector<std::uint16_t> router_bf16(router_weights.size());
+    std::vector<float> router_bias(kRouterExperts);
+    for (int expert = 0; expert < kRouterExperts; ++expert) {
+      router_bias[expert] = static_cast<float>(expert) / 128.f;
+      for (int channel = 0; channel < kHidden; ++channel) {
+        const int index = expert * kHidden + channel;
+        const float weight = static_cast<float>((channel + 3 * expert) % 17 - 8) / 32.f;
+        router_weights[index] = weight;
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &weight, sizeof(bits));
+        router_bf16[index] = static_cast<std::uint16_t>(bits >> 16);
+      }
+    }
+    const std::array<const void*, 2> routers{upload(router_weights), upload(router_bf16)};
+    const auto* bias_d = upload(router_bias);
+    auto* router_logits = allocate.template operator()<float>(kRouterExperts);
+    auto* router_ids = allocate.template operator()<int>(kTop);
+    auto* router_routes = allocate.template operator()<float>(kTop);
+    auto* router_counter = allocate.template operator()<unsigned>(1);
+    check(hipMemset(router_counter, 0, sizeof(unsigned)));
+    std::array<std::byte, kGateQuantBytes> exact_quant{};
+    fs::MoeQuantGrouped(nullptr, fs::kFmtNvfp4, x, 1, kHidden, quant, nullptr);
+    check(hipMemcpy(exact_quant.data(), quant.qx, exact_quant.size(), hipMemcpyDeviceToHost));
+    struct RouterResult {
+      std::array<float, kRouterExperts> logits;
+      std::array<int, kTop> ids;
+      std::array<float, kTop> weights;
+    };
+    const auto run_router = [&](bool half, void* shared_gate) {
+      fs::Router(nullptr, routers[half], bias_d, x, router_logits, router_counter,
+                 router_ids, router_routes, 1.f, 1, half, shared_gate);
+      RouterResult output{};
+      check(hipMemcpy(output.logits.data(), router_logits, sizeof(output.logits),
+                      hipMemcpyDeviceToHost));
+      check(hipMemcpy(output.ids.data(), router_ids, sizeof(output.ids), hipMemcpyDeviceToHost));
+      check(hipMemcpy(output.weights.data(), router_routes, sizeof(output.weights),
+                      hipMemcpyDeviceToHost));
+      unsigned counter = 1;
+      check(hipMemcpy(&counter, router_counter, sizeof(counter), hipMemcpyDeviceToHost));
+      if (counter != 0)
+        throw std::runtime_error("MoE router completion counter failed to reset");
+      return output;
+    };
+    for (bool half : {false, true}) {
+      const auto reference = run_router(half, nullptr);
+      check(hipMemset(quant.qx, 0xa5, exact_quant.size()));
+      const auto fused = run_router(half, quant.qx);
+      std::array<std::byte, kGateQuantBytes> fused_quant{};
+      check(hipMemcpy(fused_quant.data(), quant.qx, fused_quant.size(), hipMemcpyDeviceToHost));
+      if (std::memcmp(reference.logits.data(), fused.logits.data(), sizeof(reference.logits)) != 0 ||
+          reference.ids != fused.ids ||
+          std::memcmp(reference.weights.data(), fused.weights.data(), sizeof(reference.weights)) != 0 ||
+          fused_quant != exact_quant)
+        throw std::runtime_error("fused NVFP4 gate/up input or MoE router output differs");
+    }
+    std::puts("NVFP4: router fusion preserves F32 and BF16 routing and quantized input bitwise");
+  }
+  return 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+  const auto check = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
+  if (check == "--moe-expert-dispatch" || check == "--moe-w3x") {
+    try {
+      return VerifyMixedMoeDispatch(check == "--moe-w3x");
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "expert dispatch: %s\n", error.what());
+      return 1;
+    }
+  }
   std::string model, dspark, ids_in;
   int prompt = 600, tokens = 48;
   double min_acceptance = 0.2;  // 26% on the built-in prompt (UD-Q4_K_XL)

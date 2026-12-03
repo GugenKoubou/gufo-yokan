@@ -20,6 +20,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace gufo::mem {
@@ -30,6 +31,7 @@ class StateAccount;
 
 #include "src/models/inkling2/config.hpp"
 #include "src/models/inkling2/dspark.hpp"
+#include "src/models/inkling2/sparse_kv_policy.hpp"
 #include "src/models/inkling2/weights.hpp"
 
 namespace gufo::models::inkling2 {
@@ -112,6 +114,10 @@ public:
     return logits_stale_ || !logits_.empty();
   }
   [[nodiscard]] std::size_t allocated_bytes() const { return bytes_; }
+  /// The owning request supplies half-open token ranges for sparse decode.
+  void SetSparseDecodeMandatory(SparseKvMandatoryRanges ranges) {
+    sparse_decode_mandatory_ = ranges;
+  }
   /// Charges the global-attention K/V pages (mem::SessionState); null when
   /// the session has no demand-mapped state.
   [[nodiscard]] std::shared_ptr<mem::StateAccount> account() const;
@@ -135,8 +141,10 @@ private:
   SessionHooks* hooks_ = nullptr;
   std::size_t pos_ = 0;
   std::size_t verify_rows_ = 0;  // rows of an uncommitted verification
+  std::size_t verify_gpu_keep_ = 0;  // device-applied convolution/logit prefix
   std::size_t verify_row0_ = 0;  // its first row in the verification step
   Drafter::State draft_;         // DSpark context (Engine::AttachDrafter)
+  float* loop_banks_ = nullptr;
   std::size_t bytes_ = 0;
   mutable std::vector<float> logits_;
   // The logits of the last token on the device (Engine::Step and
@@ -146,11 +154,23 @@ private:
   mutable bool logits_stale_ = false;
   std::size_t vocab_ = 0;
   struct Slot {
-    void* k = nullptr;  // f16 [rows][1024]
+    void* k = nullptr;  // K and V use the same row stride
     void* v = nullptr;
+    void* packed_k = nullptr;
+    void* packed_v = nullptr;
+    void* packed_int8_k = nullptr;
+    void* prefill_far_v = nullptr;
+    std::shared_ptr<mem::Region> prefill_far_v_region;
+    std::size_t prefill_far_v_end = 0;
+    void* key_summary = nullptr;
+    int key_summary_blocks = 0;
+    void* far_v8 = nullptr;
+    std::shared_ptr<mem::Region> far_v8_region;
+    std::size_t far_v8_end = 0;
     float* conv = nullptr;  // [6656][3]
     bool global = false;
     std::size_t rows = 0;  // global: max_context; SWA: ring size
+    std::size_t row_bytes = 0;
   };
   std::array<Slot, 48> slots_{};
   void* tbl_ = nullptr;  // device table of the 48 slots (fast::SlotEntry[48])
@@ -158,6 +178,23 @@ private:
   std::unique_ptr<mem::SessionState> state_;
   /// Regions of the global-attention K and V rows, backed as rows are written.
   std::vector<std::shared_ptr<mem::Region>> regions_;
+  std::vector<std::shared_ptr<mem::Region>> packed_verify_regions_;
+  std::vector<std::shared_ptr<mem::Region>> packed_int8_regions_;
+  std::size_t packed_verify_end_ = 0;
+  std::size_t packed_int8_end_ = 0;
+  bool retain_prefill_v_tiles_ = false;
+  bool tracks_kv_metadata_ = false;
+  std::uint64_t key_summary_owner_ = 0;
+  void InvalidatePrefillVFrom(Slot& slot, std::size_t first);
+  void InvalidateKeySummaryFrom(Slot& slot, std::size_t first);
+  void InvalidatePackedKv() {
+    packed_verify_end_ = 0;
+    packed_int8_end_ = 0;
+    prefill_far_kv_generation_ = 0;
+  }
+  std::uint64_t prefill_far_kv_generation_ = 0;
+  std::uint64_t sparse_kv_generation_ = 0;
+  SparseKvMandatoryRanges sparse_decode_mandatory_{};
 };
 
 class Engine {
@@ -175,6 +212,43 @@ public:
   /// The part of session_bytes() in demand-mapped regions (0 without them).
   [[nodiscard]] std::size_t demand_mapped_bytes() const;
   [[nodiscard]] std::uint32_t ubatch() const { return ubatch_; }
+  /// True when global prefill independently reduces far and near attention.
+  [[nodiscard]] bool approx_prefill_far_near() const {
+    return approx_prefill_far_near_ && !prefill_carry_softmax_;
+  }
+  [[nodiscard]] int sparse_decode_kv_budget() const;
+  [[nodiscard]] bool sparse_decode_mandatory_enabled() const;
+  [[nodiscard]] bool sparse_verify_enabled() const;
+  /// 本文の複写検証だけで、呼び出し側が E4M3 を選択できる。
+  [[nodiscard]] bool e4m3_text_copy_enabled() const;
+  /// 本文の複写検証で E4M3 を選べる最小幅。無効時は 0。
+  [[nodiscard]] std::size_t e4m3_text_copy_min_rows() const;
+  /// 次の検証で新たにE4M3へ変換する遠方履歴の位置数。
+  [[nodiscard]] std::size_t e4m3_pending_history_rows(const Session& s) const;
+  /// 本文に限定した INT8 QK と E4M3 複写の併用設定。
+  [[nodiscard]] bool combined_dense_kv_enabled() const;
+  /// MXFP8を本文の通常トークンだけに適用する場合に真。
+  [[nodiscard]] bool mxfp8_body_kv_enabled() const;
+  [[nodiscard]] std::string_view dense_decode_cache_tag() const;
+  /// このモデルで使う decode 専用 W3X アーティファクトのキャッシュ識別子。
+  [[nodiscard]] std::string_view w3_decode_cache_tag() const;
+  [[nodiscard]] bool decode_q2_q8_experts() const;
+  [[nodiscard]] bool decode_q2_narrow_output() const;
+  [[nodiscard]] std::string_view int4_decode_head_tag() const;
+  [[nodiscard]] bool full_kv_e4m3_enabled() const;
+  [[nodiscard]] bool sparse_decode_only_with_verify() const;
+  [[nodiscard]] int prefill_far_query_rows() const { return prefill_far_query_rows_; }
+  [[nodiscard]] bool prefill_carry_softmax() const { return prefill_carry_softmax_; }
+  [[nodiscard]] bool prefill_carry_far_loop() const { return prefill_carry_far_loop_; }
+  [[nodiscard]] bool prefill_final_live_rows() const { return prefill_final_live_rows_; }
+  [[nodiscard]] bool prefill_moe_live_dispatch() const;
+  [[nodiscard]] bool prefill_tail_rebalance() const { return prefill_tail_rebalance_; }
+  [[nodiscard]] bool prefill_tail_query_tile() const { return prefill_tail_query_tile_; }
+  [[nodiscard]] int prefill_far_kv_budget() const { return prefill_far_kv_budget_; }
+  [[nodiscard]] bool shared_kv_summary() const;
+  [[nodiscard]] std::string prefill_kv_quality_key() const;
+  [[nodiscard]] int prefill_moe_p4_layer() const;
+  [[nodiscard]] int prefill_moe_p4_down_layer() const;
   [[nodiscard]] std::uint32_t max_context() const { return max_context_; }
   /// Rows of one sliding-window ring (window + ubatch); the cache layer
   /// sizes against it.
@@ -231,15 +305,19 @@ public:
   /// One decode step of `token` (the decode arithmetic, as Step); afterwards
   /// `s.logits()` holds its logits on the host.
   void Decode(Session& s, std::int32_t token);
+  /// Lets the caller preserve full attention at generation phase boundaries.
+  /// `allow_approx_body` は本文内での近似にだけ許可する。
+  void Decode(Session& s, std::int32_t token, bool allow_sparse_kv,
+              bool allow_approx_body = false);
 
   /// Waits for all queued device work (M2: the cache adapter copies state with
   /// hipMemcpy).
   void Synchronize();
 
   static constexpr std::size_t kMaxDecodeBatch = 8;
-  /// Rows of one session's verification step: the anchor and its drafts
-  /// (up to 63 copied ones).
-  static constexpr std::size_t kMaxVerifyRows = 64;
+  /// Rows of one session's verification step: the anchor and its drafts.
+  static constexpr std::size_t kStandardVerifyRows = 64;
+  static constexpr std::size_t kMaxVerifyRows = 96;
   /// Rows of a verification step of several sessions, in all.
   static constexpr std::size_t kMaxBatchVerifyRows = 16;
   /// One decode step (one token each) for up to 8 distinct sessions under a
@@ -270,7 +348,8 @@ public:
                        std::span<const bool> host, std::span<const float>* rows,
                        std::int32_t* argmax,
                        std::span<const LinearSample> linear = {},
-                       std::int32_t* sampled = nullptr);
+                       std::int32_t* sampled = nullptr, bool allow_sparse_kv = true,
+                       bool allow_approx_body = false);
 
   /// Speculative verification. `Verify` evaluates up to VerifyRows() tokens
   /// at the session's next positions in one step; row i's logits (`tokens`
@@ -285,10 +364,17 @@ public:
   /// next Verify), `argmax` (may be null) each row's first maximum (as the
   /// greedy sampler picks it) without copying the rows, and `sampled` (with
   /// `linear`) GPU linear samples without copying the rows.
+  /// `allow_e4m3_text_copy` は本文内の複写検証でだけ指定する。
+  /// `allow_approx_body` は本文内で完結する検証でだけ指定する。
+  /// `gpu_keep` requires unconstrained greedy verification with no stop
+  /// tokens in the drafts. Only the returned prefix of `argmax` is written.
+  /// CommitVerify must use exactly the returned count.
   void Verify(Session& s, std::span<const std::int32_t> tokens,
               std::span<const float>* logits, std::int32_t* argmax = nullptr,
               std::span<const LinearSample> linear = {},
-              std::int32_t* sampled = nullptr);
+              std::int32_t* sampled = nullptr, bool allow_sparse_kv = true,
+              bool allow_e4m3_text_copy = false, bool allow_approx_body = false,
+              std::size_t* gpu_keep = nullptr);
   /// Verification of several distinct sessions in one step: counts[g] rows
   /// of sessions[g] (each within VerifyRows of its session), tokens laid out
   /// session after session, at most kMaxVerifyRows in all; `logits` /
@@ -296,24 +382,29 @@ public:
   /// committed with its own CommitVerify (logits: its rows' subspan) before the
   /// next step. Every row's result is the one a lone Verify of its session
   /// gives.
+  /// 本文限定の許可は単一セッションでのみ有効。
   void VerifyBatch(std::span<Session* const> sessions,
                    std::span<const std::size_t> counts,
                    std::span<const std::int32_t> tokens,
                    std::span<const float>* logits, std::int32_t* argmax,
                    std::span<const LinearSample> linear = {},
-                   std::int32_t* sampled = nullptr);
+                   std::int32_t* sampled = nullptr, bool allow_sparse_kv = true,
+                   bool allow_e4m3_text_copy = false, bool allow_approx_body = false,
+                   std::size_t* gpu_keep = nullptr);
   /// Copies rows [first, first + count) of the last Verify/DecodeBatchRows
   /// step's device logits into host memory on demand (e.g. when a constrained
   /// greedy argmax is rejected).
   void ReadVerifyRows(std::size_t first, std::size_t count,
                       std::span<const float>* out);
   /// Empty `logits`: row keep - 1 comes from the device.
+  /// trusted_copy_ahead は確定後に続くことを確認した複写元の残り行数。
   void CommitVerify(Session& s, std::size_t keep,
-                    std::span<const float> logits);
+                    std::span<const float> logits, std::size_t trusted_copy_ahead = 0);
   /// CommitVerify of several sessions of one verification step at once.
   void CommitVerifyBatch(std::span<Session* const> sessions,
                          std::span<const std::size_t> keeps,
-                         std::span<const std::span<const float>> logits);
+                         std::span<const std::span<const float>> logits,
+                         std::size_t trusted_copy_ahead = 0);
 
   /// DSpark drafting. AttachDrafter loads the draft GGUF; call it before the
   /// first NewSession (sessions then also hold the draft context, which every
@@ -323,10 +414,19 @@ public:
   /// position).
   [[nodiscard]] bool AttachDrafter(const std::string& path, std::string* error);
   [[nodiscard]] bool has_drafter() const;
+  [[nodiscard]] bool has_dflash2() const;
+  [[nodiscard]] bool has_loop_head() const;
+  [[nodiscard]] bool has_calibrated_loop_head() const;
   [[nodiscard]] bool DraftReady(const Session& s) const;
   int Propose(Session& s, std::int32_t anchor, int n, std::int32_t* out,
               float* confidence = nullptr, const Drafter::More& more = {},
-              const Drafter::Coupled* coupled = nullptr);
+              const Drafter::Coupled* coupled = nullptr,
+              Drafter::ProposalInfo* info = nullptr);
+  /// Diagnostic export for autoregressive loop-head training traces. Requires
+  /// an attached DSpark drafter and GUFO_INKLING2_LOOP_HEAD_TRACE=1.
+  void ExportLoopHeadInput(Session& s, std::int32_t anchor,
+                           std::span<float> output);
+  void ExportLoopHeadVocab(std::span<std::int32_t> output) const;
 
   /// One decode step of `token` that leaves the logits on the device (the
   /// session copies them when read) and writes their argmax (the greedy
@@ -344,7 +444,10 @@ public:
     int done = 0;  // out
   };
   void ProposeBatch(std::span<ProposeRequest> requests);
-  void Step(Session& s, std::int32_t token, std::int32_t* argmax);
+  void Step(Session& s, std::int32_t token, std::int32_t* argmax,
+            bool allow_sparse_kv = true, bool allow_approx_body = false);
+  /// Advances one token and returns the greedy ID. Discards session logits.
+  std::int32_t StepArgmaxOnly(Session& s, std::int32_t token);
 
   /// Optional per-visit hidden-state tap for bisecting against llama.cpp:
   /// called with the visit index (0..47), a label ("l_out" or "ffn_inp") and
@@ -352,31 +455,50 @@ public:
   using Tap = std::function<void(int visit, const char* what,
                                  const std::vector<float>& row)>;
   void SetTap(Tap tap) { tap_ = std::move(tap); }
+  /// Restricts diagnostic taps to sorted, unique visit indices; empty keeps all.
+  void SetTapVisits(std::span<const int> visits);
 
 private:
+  bool prefill_tail_rebalance_ = false;
+  bool prefill_tail_query_tile_ = false;
+  int prefill_far_kv_budget_ = 0;
   Engine() = default;
   /// The buffers of one session: per visit K and V (global visits grow with
   /// the context, window visits are rings) and the convolution history.
   struct StateLayout {
     mem::StateDeclaration state{Session::kKvMarginRows};
     std::array<mem::StateBufferId, 48> k{}, v{}, conv{};
+    std::array<mem::StateBufferId, 48> packed_k{}, packed_v{}, prefill_far_v{};
+    std::array<mem::StateBufferId, 48> packed_int8_k{};
+    std::array<mem::StateBufferId, 48> key_summary{}, far_v8{};
     mem::StateBufferId table{};
-    std::array<mem::StateBufferId, 3> dk{}, dv{};  // with a drafter
+    std::array<mem::StateBufferId, Drafter::kDFlash2Layers> dk{}, dv{};
     mem::StateBufferId df{};
+    mem::StateBufferId deferred_draft_kv{};
+    mem::StateBufferId deferred_prefill_draft_window{};
+    mem::StateBufferId dloop{};
+    mem::StateBufferId dloop_projection{};
     mem::StateBufferId logits{};
   };
   [[nodiscard]] StateLayout DeclareState() const;
   /// Measures whether the decode weight prefetch pays on this device and
   /// keeps it only then.
-  void CalibrateDecodePrefetch();
   struct Impl;
   std::unique_ptr<Impl> impl_;
   Inkling2Weights weights_;
   std::shared_ptr<const core::GgufReader> reader_;
   std::size_t weight_bytes_ = 0;
   std::uint32_t max_context_ = 0;
-  std::uint32_t ubatch_ = 2048;
+  static constexpr std::uint32_t kDefaultPrefillRows = 2048;
+  static constexpr std::uint32_t kWidePrefillRows = 4096;
+  std::uint32_t ubatch_ = kDefaultPrefillRows;
+  bool approx_prefill_far_near_ = false;
+  int prefill_far_query_rows_ = 128;
+  bool prefill_carry_softmax_ = false;
+  bool prefill_carry_far_loop_ = false;
+  bool prefill_final_live_rows_ = false;
   Tap tap_;
+  std::vector<int> tap_visits_;
   std::mutex mutex_;
 };
 

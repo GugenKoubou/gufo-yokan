@@ -585,7 +585,7 @@ __device__ __forceinline__ void FinalizeSelector(
     // Earlier iterations of this kernel write this history. Reload it for
     // each conditional q; cached read-only loads break sampled replay.
     const volatile uint32_t* previous_tokens = nullptr,
-    uint32_t previous_count = 0) {
+    uint32_t previous_count = 0, float post_correction_softcap = 0.0F) {
   __shared__ float shared_scores[kSelectorThreads * kMaxSelectorTopK];
   __shared__ uint32_t shared_ids[kSelectorThreads * kMaxSelectorTopK];
   __shared__ float
@@ -664,6 +664,8 @@ __device__ __forceinline__ void FinalizeSelector(
                             part];
     }
     float score = top_scores[candidate_index] + transition;
+    if (post_correction_softcap > 0.0F)
+      score = post_correction_softcap * tanhf(score / post_correction_softcap);
     const auto id = top_ids[candidate_index];
     if (sampling.frequency_penalty != 0.0F ||
         sampling.presence_penalty != 0.0F || sampling.repeat_penalty != 1.0F) {
@@ -755,7 +757,13 @@ __device__ __forceinline__ void FinalizeSelector(
         candidate_probabilities[index] = index == best_index ? 1.0F : 0.0F;
     }
     if (output_confidence != nullptr) {
-      *output_confidence = 1.0F;
+      float denominator = 1.0F;
+      if (post_correction_softcap > 0.0F) {
+        denominator = 0.0F;
+        for (uint32_t index = 0; index < selector_top_k; ++index)
+          denominator += expf(path_scores[index] - best_score);
+      }
+      *output_confidence = 1.0F / denominator;
     }
   }
 }
@@ -809,7 +817,8 @@ __global__ void dflash_selector_finalize_batch_kernel(
         candidate_probabilities != nullptr ? candidate_probabilities + candidate
                                            : nullptr,
         partial_count, selector_rank, selector_top_k, sequence.sampling,
-        tokens + batch.token_offsets[blockIdx.x] + 1U, step);
+        tokens + batch.token_offsets[blockIdx.x] + 1U, step,
+        sequence.post_correction_softcap);
     // Thread zero publishes the predecessor for this sequence's next step.
     // Other sequences own separate token, probability and partial buffers.
     if (threadIdx.x == 0U)
@@ -1020,6 +1029,8 @@ void LaunchDFlashSelectorBatch(
         sequence.count >
             std::numeric_limits<std::uint32_t>::max() - 8U - rows ||
         !std::isfinite(sequence.temperature) || sequence.temperature < 0.0F ||
+        !std::isfinite(sequence.post_correction_softcap) ||
+        sequence.post_correction_softcap < 0.0F ||
         (sequence.temperature > 0.0F && uniforms == nullptr) ||
         (vocab.prefix != 0 &&
          (vocab.prefix > vocab_size || vocab.logits == nullptr ||

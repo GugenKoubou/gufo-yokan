@@ -11,6 +11,7 @@ benchmark/tuning executables; Python tools run from this source tree.
 | `bench/` | Kernel microbenchmarks, hipBLASLt tuning, and direct speculative-corpus checks; `model-bench.py` drives per-model BENCHMARKS.md tables against each model's reference |
 | `prof/` | rocprofv3 capture, stage summaries, and ISA inspection |
 | `serving/` | HTTP serving benchmarks |
+| `agent/` | HTTP chat client with optional session-local history search |
 | `ds4/` | DeepSeek-specific validation and experiments |
 | `expert_stream/` | Offline replay of the experimental expert store's routing traces |
 | `qwen27b/` | Qwen27B/DFlash2 kernels, reference checks, and vision validation |
@@ -32,6 +33,33 @@ See [performance commands](../docs/internal/performance.md),
 Functional and regression tests live in [tests/functional/](../tests/functional/README.md),
 including the OpenAI SDK suites and interrupted-chat/disk replay. Use its runner
 for API changes.
+
+## Agent conversation history
+
+From the source checkout, start a client against an existing gufo server.
+
+```sh
+python3 tools/agent/chat.py --model MODEL_ID --append-only-history
+```
+
+The optimal profile exports `GUFO_AGENT_APPEND_ONLY_HISTORY=1` when loaded
+with `set -a` and `source profile.env`. Override it with
+`--no-append-only-history` to disable the search index.
+
+Use `/search TERM` to look up confirmed messages in the current session. Search matches whole terms case-insensitively and prints recent matches locally.
+Multiple terms must all occur in a message. Unsegmented Japanese text is
+indexed as a single term per contiguous word run. Every
+model request still sends the original messages in the same order, followed by
+the new user message. Keep the model, message template, and tool definitions
+stable for prefix reuse. History and the index live in process memory and are
+discarded on exit. The configured context limit still applies.
+
+For a Python agent using Chat Completions, import `Conversation` from
+`tools.agent.chat`. Call `messages(*pending)` to construct the request and
+`append(*confirmed)` after committing the turn. Include assistant tool calls
+and the corresponding tool outputs in their original order. A caller may
+append a selected search result as a new message if its workflow requires it.
+Third-party clients must integrate the helper in their own history controller.
 
 ## Qwen27B
 

@@ -1,4 +1,5 @@
 #include "src/models/inkling2/cache_adapter.hpp"
+#include "src/models/inkling2/prefill_pass_layout.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -64,13 +65,16 @@ void Inkling2Slot::BeforeWrite(std::size_t first, std::size_t end) {
   // in the middle of a restore must not execute; a failed one neither.
   if (restoring || failed)
     throw std::logic_error("inkling2 slot is not ready for execution");
-  const std::uint32_t ring = adapter_.layout_.ring_rows();
   for (const auto& c : adapter_.layout_.components()) {
     if (!HasRows(c.descriptor.kind))
       continue;
-    guard_.BeforeOverwrite(c.descriptor.id, first, end);
+    const auto component_first = StateLayout::ComponentRows(c, first);
+    const auto component_end = StateLayout::ComponentRows(c, end);
+    if (component_first < component_end)
+      guard_.BeforeOverwrite(c.descriptor.id, component_first, component_end);
     // A window ring also overwrites the rows it evicts: row r - ring for every
     // new row r.
+    const auto ring = adapter_.layout_.WindowRingRows(c);
     if (!c.global && end > ring) {
       const Rows a = std::max<Rows>(first, ring) - ring, b = end - ring;
       if (a < b)
@@ -83,14 +87,14 @@ void Inkling2Slot::GuardAll() {
   const Rows rows = adapter_.engine_->max_context();
   for (const auto& c : adapter_.layout_.components())
     if (HasRows(c.descriptor.kind))
-      guard_.BeforeOverwrite(c.descriptor.id, 0, rows);
+      guard_.BeforeOverwrite(c.descriptor.id, 0, StateLayout::ComponentRows(c, rows));
 }
 
 void Inkling2Slot::ReleaseAll() noexcept {
   const Rows rows = adapter_.engine_->max_context();
   for (const auto& c : adapter_.layout_.components())
     if (HasRows(c.descriptor.kind))
-      guard_.BeforeRelease(c.descriptor.id, 0, rows);
+      guard_.BeforeRelease(c.descriptor.id, 0, StateLayout::ComponentRows(c, rows));
 }
 
 // ---- adapter
@@ -100,7 +104,9 @@ Inkling2CacheAdapter::Inkling2CacheAdapter(std::shared_ptr<Engine> engine,
                                            cache::Identity identity,
                                            bool durable, std::size_t plan_step)
     : engine_(std::move(engine)),
-      layout_(engine_->config(), engine_->ring_rows(), engine_->has_drafter()),
+      layout_(engine_->config(), engine_->ring_rows(), engine_->has_drafter(),
+              engine_->full_kv_e4m3_enabled(), engine_->has_dflash2(),
+              engine_->shared_kv_summary()),
       identity_(std::move(identity)),
       durable_(durable),
       plan_step_(plan_step) {
@@ -184,9 +190,11 @@ std::vector<Rows> Inkling2CacheAdapter::PlanPrefill(const cache::Slot& slot,
   if (!s.IsValid() || first > end || end > engine_->max_context())
     throw std::invalid_argument("invalid Inkling 2 prefill plan");
   std::vector<Rows> plan;
-  while (first < end) {
-    first += std::min<Rows>(end - first, plan_step_);
-    plan.push_back(first);
+  const auto layout = PrefillPassLayout::Plan(first, end - first, plan_step_,
+                                              engine_->prefill_tail_rebalance());
+  for (std::size_t row = 0; row < layout.rows;) {
+    row = layout.ChunkEnd(row);
+    plan.push_back(first + row);
   }
   return plan;
 }
@@ -320,21 +328,23 @@ cache::Completion Inkling2CacheAdapter::CopyRowsOut(const cache::Slot& slot,
   const auto& c = layout_.Component(id);
   if (!HasRows(c.descriptor.kind))
     throw std::invalid_argument("component has no rows");
-  const Rows pos = s.boundary != nullptr
-                       ? s.boundary->cp->position
-                       : SessionStateAccess::Position(s.session());
+  const Rows pos = StateLayout::ComponentRows(
+      c, s.boundary != nullptr ? s.boundary->cp->position
+                              : SessionStateAccess::Position(s.session()));
   const Rows written = s.boundary != nullptr ? s.boundary->cp->valid_end : pos;
-  const Rows oldest = c.global || written <= layout_.ring_rows()
-                          ? 0
-                          : written - layout_.ring_rows();
+  const auto ring = layout_.WindowRingRows(c);
+  const Rows oldest = c.global || written <= ring ? 0 : written - ring;
   if (first > end || end > pos || (first < end && first < oldest) ||
-      bytes.size() != (end - first) * kKvRowBytes)
+      bytes.size() != (end - first) * c.descriptor.row_bytes)
     throw std::invalid_argument("invalid Inkling 2 row capture");
   if (first == end)
     return Done();
   engine_->Synchronize();
-  SessionStateAccess::RowsOut(s.session(), c.visit, c.part == Part::kValue,
-                              first, end, bytes.data());
+  if (c.part == Part::kKeySummary)
+    SessionStateAccess::ReadKeySummaries(s.session(), c.visit, first, end, bytes.data());
+  else
+    SessionStateAccess::RowsOut(s.session(), c.visit, c.part == Part::kValue,
+                                first, end, bytes.data());
   return Done();
 }
 
@@ -347,7 +357,7 @@ std::span<const std::byte> Inkling2CacheAdapter::BorrowRowsView(
   if (!s.IsValid())
     throw std::logic_error("cannot borrow rows of an invalid Inkling 2 slot");
   const auto& c = layout_.Component(id);
-  if (!c.global || !HasRows(c.descriptor.kind))
+  if (!c.global || !HasRows(c.descriptor.kind) || c.part == Part::kKeySummary)
     return {};
   const Rows pos = s.boundary != nullptr
                        ? s.boundary->cp->position
@@ -407,11 +417,14 @@ cache::Completion Inkling2CacheAdapter::CopyRowsIn(
     const auto valid = s.expected[id.value - 1].valid_rows;
     const auto [lo, hi] = StateLayout::RestoreRange(c.descriptor, valid);
     if (first > end || end > hi || (first < end && first < lo) ||
-        bytes.size() != (end - first) * kKvRowBytes)
+        bytes.size() != (end - first) * c.descriptor.row_bytes)
       throw std::invalid_argument("invalid Inkling 2 row restore");
     if (first < end) {
-      SessionStateAccess::RowsIn(s.session(), c.visit, c.part == Part::kValue,
-                                 first, end, bytes.data());
+      if (c.part == Part::kKeySummary)
+        SessionStateAccess::WriteKeySummaries(s.session(), c.visit, first, end, bytes.data());
+      else
+        SessionStateAccess::RowsIn(s.session(), c.visit, c.part == Part::kValue,
+                                   first, end, bytes.data());
       const std::lock_guard lock(s.restore_mutex);
       s.coverage[id.value - 1].emplace_back(first, end);
     }
@@ -517,6 +530,8 @@ bool Inkling2CacheAdapter::Validate(
   SessionStateAccess::SetFrontier(
       s.session(), target, s.meta.logits_valid ? s.logits.data() : nullptr,
       s.logits.size());
+  if (engine_->shared_kv_summary())
+    SessionStateAccess::PublishKeySummaries(s.session(), target);
   if (layout_.drafter())
     SessionStateAccess::DraftIn(s.session(), s.meta);
   s.block = static_cast<Block>(s.meta.block);

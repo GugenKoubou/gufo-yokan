@@ -16,6 +16,7 @@
 // work inside the
 //    guard callback (as the cache does).
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 
 #include "src/models/inkling2/cache_adapter.hpp"
 #include "src/models/inkling2/engine.hpp"
+#include "src/models/inkling2/full_kv_layout.hpp"
 
 // An external extension target may not link gufo_cache (the `gufo` binary has
 // it), so this tool carries its own copy of the 40 lines of
@@ -87,7 +89,8 @@ struct CountingGuard final : gc::MutationGuard {
       const auto have = pos[id.value - 1].valid_rows;
       if (first < have && id.value > 3) {
         const auto stop = std::min<gc::Rows>(end, have);
-        std::vector<std::byte> buf((stop - first) * i2::kKvRowBytes);
+        const auto row_bytes = adapter->layout().Component(id).descriptor.row_bytes;
+        std::vector<std::byte> buf((stop - first) * row_bytes);
         NullStream st;
         auto done = adapter->CopyRowsOut(*slot, id, first, stop, buf, st);
         if (done.Wait() == gc::TransferResult::kSucceeded)
@@ -225,6 +228,134 @@ bool Same(const std::vector<float>& a, const std::vector<float>& b) {
   g_worst = std::max(g_worst, d);
   return g_noise == 0 ? d == 0 : d <= 8 * g_noise;
 }
+
+// 同じV行を部分復元して、変更範囲より前の転置済みデータの再利用を調べる。
+void CheckPrefillVReuse(i2::Engine& engine, std::span<const std::int32_t> prompt,
+                        std::span<const std::int32_t> tail) {
+  REQUIRE(!engine.has_drafter() && !engine.full_kv_e4m3_enabled() &&
+              prompt.size() >= 2 * engine.ubatch() && tail.size() >= 512,
+          "V tile check requires FP16, no drafter, two full chunks and a long tail");
+  auto control = engine.NewSession();
+  auto restored = engine.NewSession();
+  const i2::PrefillYield yield{.cancelled = [] { return false; }};
+  // コールド単一コピーを抑え、セッションに保持できるVの派生配置を作る。
+  engine.Forward(*control, prompt, {}, &yield);
+  engine.Forward(*restored, prompt, {}, &yield);
+  const auto row = prompt.size() - engine.ubatch() - 1;
+  const auto& cfg = engine.config();
+  std::vector<std::byte> frozen(cfg.n_head_kv * cfg.head_dim * sizeof(std::uint16_t));
+  for (std::uint32_t visit = 0; visit < cfg.n_visits; ++visit) {
+    if (!i2::SessionStateAccess::Global(*restored, visit))
+      continue;
+    i2::SessionStateAccess::RowsOut(*restored, visit, true, row, row + 1, frozen.data());
+    i2::SessionStateAccess::RowsIn(*restored, visit, true, row, row + 1, frozen.data());
+  }
+  engine.Forward(*control, tail);
+  const auto start = std::chrono::steady_clock::now();
+  engine.Forward(*restored, tail);
+  const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start);
+  REQUIRE(restored->logits() == control->logits(), "partial V restore changed prefill logits");
+  std::fprintf(stderr, "PASS partial V restore at %zu, appended %zu, seconds=%.6f\n",
+               row, tail.size(), elapsed.count());
+}
+
+// 保留済み局所KVを持つセッションを取り消し、同じ入力で再実行する。
+void CheckPrefillDraftCancel(i2::Engine& engine, std::span<const std::int32_t> prompt,
+                             std::int32_t anchor) {
+  const auto pass = engine.ubatch();
+  REQUIRE(engine.has_drafter() && prompt.size() == 2 * pass,
+          "cancel check needs DSpark and two full chunks");
+  auto trial = engine.NewSession();
+  engine.Forward(*trial, prompt.first(pass));
+  const i2::PrefillYield interrupt{.yield = {}, .cancelled = [] { return true; }};
+  bool cancelled = false;
+  try {
+    engine.Forward(*trial, prompt.subspan(pass), {}, &interrupt);
+  } catch (const i2::PrefillCancelled&) {
+    cancelled = true;
+  }
+  REQUIRE(cancelled && trial->position() == 0 && trial->logits().empty(),
+          "cancelled prefill must discard the uncommitted session");
+  auto reference = engine.NewSession();
+  for (auto* session : {trial.get(), reference.get()}) {
+    engine.Forward(*session, prompt.first(pass));
+    engine.Forward(*session, prompt.subspan(pass));
+  }
+  REQUIRE(trial->logits() == reference->logits(), "cancelled prefill changed replay logits");
+  std::int32_t a[i2::Drafter::kMaxDraft]{}, b[i2::Drafter::kMaxDraft]{};
+  float pa[i2::Drafter::kMaxDraft]{}, pb[i2::Drafter::kMaxDraft]{};
+  const auto count = engine.Propose(*trial, anchor, i2::Drafter::kMaxDraft, a, pa);
+  REQUIRE(count > 0 && count == engine.Propose(*reference, anchor, i2::Drafter::kMaxDraft, b, pb) &&
+              std::memcmp(a, b, sizeof a) == 0 && std::memcmp(pa, pb, sizeof pa) == 0,
+          "cancelled prefill changed DSpark proposals after replay");
+  std::fprintf(stderr, "PASS deferred prefill cancel and replay: %zu rows, %d identical proposals\n",
+               prompt.size(), count);
+}
+
+void CheckCanonicalKvRestore(i2::Inkling2CacheAdapter& adapter,
+                             CountingGuard& guard,
+                             std::span<const std::int32_t> prompt,
+                             std::span<const std::int32_t> tail) {
+  auto& engine = *adapter.engine_for_test();
+  REQUIRE(engine.full_kv_e4m3_enabled(), "enable GUFO_INKLING2_APPROX_FULL_KV_E4M3=1");
+  REQUIRE(tail.size() >= 3, "at least three continuation tokens are required");
+  auto original = adapter.CreateSlot(guard);
+  auto& source = adapter.GetSession(*original);
+  engine.Forward(source, prompt);
+  const auto snapshot = Capture(adapter, *original);
+  auto restored = adapter.CreateSlot(guard);
+  Restore(adapter, *restored, snapshot);
+  auto& target = adapter.GetSession(*restored);
+  REQUIRE(target.logits() == source.logits(), "restored frontier must match exactly");
+  const auto layout = adapter.layout().components();
+  std::size_t compressed = 0;
+  for (std::size_t i = 0; i < layout.size(); ++i) {
+    const auto& c = layout[i];
+    if (c.descriptor.kind == gc::ComponentKind::kPrivateState)
+      continue;
+    const bool full = c.global && c.visit < i2::kVisits;
+    REQUIRE(c.descriptor.row_bytes == (full ? i2::kFullKvE4m3RowBytes : i2::kKvRowBytes),
+            "component %zu row size %zu", i, c.descriptor.row_bytes);
+    if (!full)
+      continue;
+    ++compressed;
+    REQUIRE(c.descriptor.layout_version == i2::kFullKvE4m3LayoutVersion,
+            "compressed rows require a distinct version");
+    const auto bytes = adapter.BorrowRowsView(*restored, c.descriptor.id, 0, 1);
+    REQUIRE(bytes.size() == i2::kFullKvE4m3RowBytes, "borrowed compressed row size");
+    for (int head = 0; head < i2::kFullKvHeads; ++head) {
+      std::uint16_t scale;
+      const auto offset = i2::kFullKvPayloadBytes + head * sizeof(scale);
+      std::memcpy(&scale, snapshot.data[i].data() + offset, sizeof(scale));
+      REQUIRE(scale >= 0x0400 && scale <= 0x7800 && (scale & 0x03ffu) == 0,
+              "invalid scale on component %zu head %d", i, head);
+    }
+  }
+  REQUIRE(compressed != 0, "no canonical K/V components");
+  const auto verify_width = std::min({std::size_t{8}, engine.VerifyRows(source),
+                                      tail.size() - 1});
+  REQUIRE(verify_width >= 2, "test prompt ends too close to a verify bucket boundary");
+  auto continue_after_reject = [&](i2::Session& session) {
+    std::span<const float> rows;
+    engine.Verify(session, tail.first(verify_width), &rows);
+    std::vector<float> logits(rows.begin(), rows.end());
+    engine.CommitVerify(session, 1, rows);
+    engine.Step(session, tail[verify_width], nullptr);
+    const auto& next = session.logits();
+    logits.insert(logits.end(), next.begin(), next.end());
+    return logits;
+  };
+  const auto want = continue_after_reject(source);
+  const auto got = continue_after_reject(target);
+  REQUIRE(got == want, "restored verify/reject/decode must match uninterrupted logits");
+  REQUIRE(std::all_of(got.begin(), got.end(), [](float x) { return std::isfinite(x); }),
+          "compressed cache produced a nonfinite logit");
+  REQUIRE(Capture(adapter, *restored).data == Capture(adapter, *original).data,
+          "restored canonical state differs after verified rejection and reassignment");
+  std::fprintf(stderr, "PASS canonical E4M3 restore: %zu compressed components, %zu-byte rows, "
+                       "%zu-row verification with rejection and continuation\n",
+               compressed, i2::kFullKvE4m3RowBytes, verify_width);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -234,6 +365,9 @@ int main(int argc, char** argv) {
                   48;  // n > ring rows (1024 + ubatch), so the SWA rings wrap
   std::size_t chunk_prompt = 1853;  // over 1K keys, under one ubatch
   bool chunks_only = false;
+  bool canonical_restore_only = false;
+  bool prefill_v_reuse_only = false;
+  bool prefill_draft_cancel_only = false;
   std::string dspark;  // drafter GGUF: its context is checkpointed too
   for (int i = 1; i < argc; ++i) {
     const std::string k = argv[i];
@@ -252,13 +386,21 @@ int main(int argc, char** argv) {
       chunk_prompt = std::strtoull(next().c_str(), nullptr, 10);
     else if (k == "--chunks-only")
       chunks_only = true;
+    else if (k == "--canonical-restore-only")
+      canonical_restore_only = true;
+    else if (k == "--prefill-v-reuse-only")
+      prefill_v_reuse_only = true;
+    else if (k == "--prefill-draft-cancel-only")
+      prefill_draft_cancel_only = true;
     else if (k == "--dspark")
       dspark = next();
   }
   if (model.empty() || idsf.empty()) {
     std::fprintf(stderr,
                  "usage: inkling2_cache_test --model GGUF --ids ids.bin [--n "
-                 "N] [--tail T] [--chunk-prompt P] [--chunks-only] [--dspark "
+                 "N] [--tail T] [--chunk-prompt P] [--chunks-only] "
+                 "[--canonical-restore-only] [--prefill-v-reuse-only] "
+                 "[--prefill-draft-cancel-only] [--dspark "
                  "DRAFT]\n");
     return 2;
   }
@@ -303,6 +445,19 @@ int main(int argc, char** argv) {
 
   const std::span<const std::int32_t> prompt(ids.data(), n),
       more(ids.data() + n, tail);
+  if (prefill_v_reuse_only) {
+    CheckPrefillVReuse(eng, prompt, more);
+    return 0;
+  }
+  if (prefill_draft_cancel_only) {
+    REQUIRE(!more.empty(), "cancel replay check needs an anchor token");
+    CheckPrefillDraftCancel(eng, prompt, more.front());
+    return 0;
+  }
+  if (canonical_restore_only) {
+    CheckCanonicalKvRestore(adapter, guard, prompt, more);
+    return 0;
+  }
 
   // ---- 0. chunk invariance ----
   // A restored prefix plus a tail prefill must equal one prefill of the whole
@@ -573,14 +728,16 @@ int main(int argc, char** argv) {
   // the wrap. Restoring each checkpoint must yield bit-identical logits,
   // continuations, and (with --dspark) draft proposals to stopping prefill at
   // that boundary.
-  constexpr std::size_t kInPassLen = 5000;
-  if (n < kInPassLen) {
+  const std::size_t pass_rows = eng.ubatch();
+  const std::size_t in_pass_rows = 2 * pass_rows + 904;
+  if (n < in_pass_rows) {
     std::fprintf(stderr, "SKIP in-pass checkpoints: needs --n %zu\n",
-                 kInPassLen);
+                 in_pass_rows);
   } else {
-    const std::span<const std::int32_t> ip_prompt(ids.data(), kInPassLen);
+    const std::span<const std::int32_t> ip_prompt(ids.data(), in_pass_rows);
     const std::size_t ip_len = ip_prompt.size();
-    const std::vector<std::size_t> bounds = {700, 1500, 2048, 2600, 4096, 4200};
+    const std::vector<std::size_t> bounds = {
+        700, 1500, pass_rows, pass_rows + 552, 2 * pass_rows, 2 * pass_rows + 104};
     const std::vector<i2::Block> blocks = {
         i2::Block::kIdle, i2::Block::kAfterHeader, i2::Block::kText,
         i2::Block::kIdle, i2::Block::kText,        i2::Block::kIdle};
@@ -589,10 +746,9 @@ int main(int argc, char** argv) {
     for (const std::size_t b : bounds)
       REQUIRE(eng.CanCaptureInPass(0, ip_len, b),
               "CanCaptureInPass rejected %zu", b);
-    // Boundary whose FirstChunkRow would be evicted from the 3072-row SWA ring
-    // (offset=2049, u_end=4097, boundary=2050 -> first_chunk=1024, span=3073)
-    // must be rejected.
-    REQUIRE(!eng.CanCaptureInPass(2049, 2048, 2050),
+    // 未整列の開始位置では、境界に必要な先頭256行タイルを1行でも
+    // 上書きする場合、途中保存できない。
+    REQUIRE(!eng.CanCaptureInPass(pass_rows + 1, pass_rows, pass_rows + 2),
             "CanCaptureInPass accepted evicted window boundary");
 
     auto slot_ip = adapter.CreateSlot(guard);

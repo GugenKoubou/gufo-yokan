@@ -101,6 +101,7 @@ struct DFlashSelectorSequence {
   float temperature;
   DFlashSampling sampling;
   DFlashSelectorVocab vocab{};
+  float post_correction_softcap{0.0F};
 };
 
 // Proposal rows are contiguous by sequence. Each token sequence includes its

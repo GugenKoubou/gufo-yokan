@@ -1,7 +1,7 @@
 // Component layout of an Inkling 2 Mini session for Gufo's component cache.
 //
-// One session holds, per layer visit (48 of them), a K and a V row stream (f16,
-// 8 heads x 128 = 1024 values = 2 KiB per row), and a short-convolution
+// One session holds, per layer visit (48 of them), a K and a V row stream (f16
+// by default, or canonical E4M3 for global visits), and a short-convolution
 // history. The 8 full-attention visits are append rows (the whole history); the
 // 40 sliding-window visits are window rows (the last 1024). Everything else
 // (conv state, logits of the last token, position and block framing) is private
@@ -41,7 +41,7 @@ inline constexpr std::size_t kMetaBytes = 64;
 inline constexpr std::uint32_t kDraftLayers = 3;
 inline constexpr std::size_t kDraftFBytes = 2304 * 4;  // Markov vector, F32
 
-enum class Part : std::uint8_t { kMeta, kLogits, kConv, kKey, kValue, kDraftF };
+enum class Part : std::uint8_t { kMeta, kLogits, kConv, kKey, kValue, kDraftF, kKeySummary };
 
 struct StateComponent {
   cache::ComponentDescriptor descriptor;
@@ -80,15 +80,19 @@ static_assert(sizeof(StateMeta) == kMetaBytes);
 class StateLayout {
 public:
   /// `ring_rows`: rows of one sliding-window ring (at least window + chunk -
-  /// 1). `drafter`: the session also holds a DSpark drafter's context.
+  /// 1). `drafter`: the session also holds a draft context.
   StateLayout(const Inkling2Config& config, std::uint32_t ring_rows,
-              bool drafter = false);
+              bool drafter = false, bool canonical_e4m3 = false,
+              bool dflash2 = false, bool key_summary = false);
+  [[nodiscard]] static cache::Rows ComponentRows(const StateComponent& component,
+                                                  cache::Rows tokens);
 
   [[nodiscard]] std::span<const StateComponent> components() const {
     return components_;
   }
   [[nodiscard]] const StateComponent& Component(cache::ComponentId id) const;
   [[nodiscard]] std::uint32_t ring_rows() const { return ring_rows_; }
+  [[nodiscard]] cache::Rows WindowRingRows(const StateComponent& component) const;
   [[nodiscard]] std::size_t logits_bytes() const { return logits_bytes_; }
   [[nodiscard]] std::size_t vocab() const { return vocab_; }
   [[nodiscard]] bool drafter() const { return drafter_; }
@@ -138,6 +142,11 @@ public:
                       cache::Rows first, cache::Rows end, std::byte* dst);
   static void RowsIn(Session&, std::uint32_t visit, bool value,
                      cache::Rows first, cache::Rows end, const std::byte* src);
+  static void ReadKeySummaries(Session&, std::uint32_t visit, cache::Rows first,
+                               cache::Rows end, std::byte* dst);
+  static void WriteKeySummaries(Session&, std::uint32_t visit, cache::Rows first,
+                                cache::Rows end, const std::byte* src);
+  static void PublishKeySummaries(Session&, std::size_t position);
   /// `n` bytes at byte `inner` of the conv history of one visit.
   static void ConvVisitOut(const Session&, std::uint32_t visit,
                            std::size_t inner, std::size_t n, std::byte* dst);
@@ -174,6 +183,7 @@ private:
   struct Stream {
     void* base;
     std::size_t rows;
+    std::size_t row_bytes;
     bool global;
   };
   static Stream RowStream(const Session&, std::uint32_t visit, bool value);

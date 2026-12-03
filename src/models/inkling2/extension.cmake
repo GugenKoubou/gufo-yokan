@@ -7,6 +7,8 @@ gufo_extension_target(
   NAME gufo_inkling2
   SOURCES
     config.cpp
+    expert_w3x.cpp
+    loop_head.cpp
     weights.cpp
     probe.cpp
     extension.cpp
@@ -35,6 +37,7 @@ gufo_extension_target(
     runner.cpp
     provider.cpp
     dspark.cpp
+    dflash2.cpp
     vision/vision_image.cpp
     vision/mmproj_gguf.cpp
   LINK_LIBRARIES
@@ -42,6 +45,7 @@ gufo_extension_target(
     gufo_core
     gufo_ext_hip
     gufo_cache_hip
+    gufo::qwen_family
     hip::host
 )
 if(TARGET gufo_inkling2_hip)
@@ -119,6 +123,7 @@ gufo_extension_target(
     tests/spec/spec_test.cpp
   LINK_LIBRARIES
     gufo_inkling2_hip
+    hip::host
 )
 gufo_extension_target(
   NAME inkling2_cache_test
@@ -127,6 +132,54 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_inkling2_hip
 )
+
+gufo_extension_target(
+  NAME inkling2_copy_ramp_test
+  SOURCES
+    tests/copy_ramp_test.cpp
+  LINK_LIBRARIES
+    gufo_inkling2
+)
+if(TARGET inkling2_copy_ramp_test)
+  add_test(NAME inkling2.copy_ramp COMMAND inkling2_copy_ramp_test)
+  set_tests_properties(inkling2.copy_ramp PROPERTIES LABELS inkling2)
+endif()
+
+gufo_extension_target(
+  NAME inkling2_loop_trace_test
+  SOURCES
+    tests/loop_trace_test.cpp
+  LINK_LIBRARIES
+    gufo_inkling2
+)
+if(TARGET inkling2_loop_trace_test)
+  add_test(NAME inkling2.loop_trace COMMAND inkling2_loop_trace_test)
+  set_tests_properties(inkling2.loop_trace PROPERTIES LABELS inkling2)
+endif()
+
+gufo_extension_target(
+  NAME inkling2_w3x_test
+  SOURCES
+    tests/spec/w3x_test.cpp
+  LINK_LIBRARIES
+    gufo_inkling2
+)
+if(TARGET inkling2_w3x_test)
+  add_test(NAME inkling2.w3x COMMAND inkling2_w3x_test)
+  set_tests_properties(inkling2.w3x PROPERTIES LABELS inkling2)
+endif()
+
+gufo_extension_target(
+  NAME inkling2_loop_head_test
+  SOURCES
+    tests/loop_head_test.cpp
+  LINK_LIBRARIES
+    gufo_inkling2
+)
+if(TARGET inkling2_loop_head_test)
+  add_test(NAME inkling2.loop_head COMMAND inkling2_loop_head_test)
+  set_tests_properties(inkling2.loop_head PROPERTIES LABELS inkling2)
+endif()
 
 if(TARGET inkling2_probe_test)
   add_test(NAME inkling2.probe COMMAND inkling2_probe_test)

@@ -142,6 +142,22 @@
       ],
       "role": "test"
     },
+    "inkling2_copy_ramp_test": {
+      "requires": ["testing"],
+      "role": "test"
+    },
+    "inkling2_loop_trace_test": {
+      "requires": ["testing"],
+      "role": "test"
+    },
+    "inkling2_w3x_test": {
+      "requires": ["testing"],
+      "role": "test"
+    },
+    "inkling2_loop_head_test": {
+      "requires": ["testing"],
+      "role": "test"
+    },
     "inkling2_spec_test": {
       "requires": [
         "hip",
@@ -199,6 +215,18 @@
       "ctest": "inkling2\\.policy",
       "check_pr": true,
       "windows_build": true
+    },
+    {
+      "target": "inkling2_loop_trace_test",
+      "ctest": "inkling2\\.loop_trace",
+      "check_pr": false,
+      "windows_build": false
+    },
+    {
+      "target": "inkling2_loop_head_test",
+      "ctest": "inkling2\\.loop_head",
+      "check_pr": false,
+      "windows_build": false
     }
   ],
   "test_labels": [

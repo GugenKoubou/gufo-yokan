@@ -6,8 +6,12 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
+#include "src/models/inkling2/expert_w3x_format.hpp"
+#include "src/models/inkling2/hip/dense_w3.hpp"
 #include "src/models/inkling2/hip/dspark.hpp"
+#include "src/models/inkling2/loop_head.hpp"
 
 namespace gufo::models::inkling2::dsp {
 namespace {
@@ -39,6 +43,19 @@ __device__ __forceinline__ float bsum256(float v, float* red) {
     t += red[i];
   return t;
 }
+__device__ __forceinline__ float bsum128(float v, float* red) {
+  v = wsum(v);
+  const int w = threadIdx.x / 32, l = threadIdx.x % 32;
+  __syncthreads();
+  if (l == 0)
+    red[w] = v;
+  __syncthreads();
+  float t = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    t += red[i];
+  return t;
+}
 __device__ __forceinline__ float bf16f(uint16_t b) {
   return __uint_as_float(static_cast<uint32_t>(b) << 16);
 }
@@ -47,9 +64,29 @@ __device__ __forceinline__ float sigm(float x) {
 }
 
 // ---- feature mixes: block per (row, j) -------------------------------------
-__global__ void __launch_bounds__(256) k_mix(MixArgs a) {
+template<bool LivePrefill, bool DeferredWindow = false>
+__global__ void __launch_bounds__(256)
+k_mix(MixArgs a, int first_window_0, int first_window_2,
+      _Float16* window_0, _Float16* window_2) {
   __shared__ float red[8];
-  const int r = blockIdx.x, j = blockIdx.y;
+  int r = blockIdx.x, j = blockIdx.y;
+  if constexpr (LivePrefill) {
+    const int window_0 = a.n - first_window_0;
+    const int window_2 = a.n - first_window_2;
+    const int global_end = window_0 + a.n;
+    if (r < window_0) {
+      r += first_window_0;
+    } else if (r < global_end) {
+      j = 1;
+      r -= window_0;
+    } else if (r < global_end + window_2) {
+      j = 2;
+      r += first_window_2 - global_end;
+    } else {
+      j = 3;
+      r = a.n - 1;
+    }
+  }
   const float* f = a.feat + (size_t)r * 4 * kEmbd;
   float v[9], ss = 0.f;
 #pragma unroll
@@ -64,14 +101,30 @@ __global__ void __launch_bounds__(256) k_mix(MixArgs a) {
   }
   const float inv = rsqrtf(bsum256(ss, red) / kEmbd + a.eps);
   float* o = a.out + ((size_t)r * 4 + j) * kEmbd;
+  if (j == 3 && r == a.n - 1 && a.last_markov != nullptr)
+    o = a.last_markov;
+  _Float16* half_out = nullptr;
+  if constexpr (DeferredWindow) {
+    if (j < 3) {
+      half_out = a.out16 + ((size_t)j * (a.ld16 ? a.ld16 : a.n) + r) * kEmbd;
+      if (j == 0)
+        half_out = window_0 + (size_t)r * kEmbd;
+      if (j == 2)
+        half_out = window_2 + (size_t)r * kEmbd;
+    }
+  }
 #pragma unroll
   for (int t = 0; t < 9; ++t) {
     const int c = threadIdx.x + 256 * t;
     const float y = v[t] * inv * a.w[j][c];
     o[c] = y;
-    if (j < 3)
+    if constexpr (DeferredWindow) {
+      if (j < 3)
+        half_out[c] = (_Float16)y;
+    } else if (j < 3) {
       a.out16[((size_t)j * (a.ld16 ? a.ld16 : a.n) + r) * kEmbd + c] =
           (_Float16)y;
+    }
   }
 }
 
@@ -157,14 +210,15 @@ __global__ void __launch_bounds__(256)
 }
 
 // ---- per-head q/k norm + rope: block per (row, head of q or k) -------------
+template <int Heads>
 __global__ void __launch_bounds__(64)
     k_qk(float* q, float* k, const float* qn, const float* kn, const int* pos,
          float theta, float eps) {
   __shared__ float red[2];
   const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
-  const bool isq = h < kHeads;
-  float* x = isq ? q + (size_t)r * kQ + h * kHead
-                 : k + (size_t)r * kKV + (h - kHeads) * kHead;
+  const bool isq = h < Heads;
+  float* x = isq ? q + (size_t)r * Heads * kHead + h * kHead
+                 : k + (size_t)r * kKV + (h - Heads) * kHead;
   const float* w = isq ? qn : kn;
   float x0 = x[d], x1 = x[d + 64];
   const float ss = wsum(x0 * x0 + x1 * x1);
@@ -185,12 +239,15 @@ __global__ void __launch_bounds__(64)
 // (8 waves) takes keys w, w + 8, ... of its split, lane l holds dims 4l..4l+3.
 // Online softmax per row in registers, merged across the waves in LDS, then
 // across the splits.
+template<int NQ, int Heads = kHeads>
 __global__ void __launch_bounds__(256) k_attn(AttnArgs a) {
-  constexpr int NQ = kBlock;
-  const int h = blockIdx.x, kvh = h / 3, split = blockIdx.y,
+  constexpr int kRowsPerMerge = NQ < 4 ? NQ : 4;
+  constexpr bool kDFlash2 = Heads == kDFlash2Heads;
+  constexpr int kQueryWidth = Heads * kHead;
+  const int h = blockIdx.x, kvh = h / (Heads / kKvHeads), split = blockIdx.y,
             w = threadIdx.x / 32, l = threadIdx.x % 32;
   const int pos = *a.pos;
-  const int lo = max(a.first, a.window ? max(0, pos - a.window) : 0);
+  const int lo = max(a.first, a.window ? max(0, pos - a.window + kDFlash2) : 0);
   const int nctx = pos - lo, nkeys = nctx + kBlock;
   const int nsplits = a.nsplits;
   const int per = (nkeys + nsplits - 1) / nsplits;
@@ -198,7 +255,7 @@ __global__ void __launch_bounds__(256) k_attn(AttnArgs a) {
   float4 qv[NQ];
 #pragma unroll
   for (int r = 0; r < NQ; ++r)
-    qv[r] = ((const float4*)(a.q + (size_t)r * kQ + h * kHead))[l];
+    qv[r] = ((const float4*)(a.q + (size_t)r * kQueryWidth + h * kHead))[l];
   constexpr float scale = 0.08838834764831845f;
   float m[NQ], s[NQ];
   float4 o[NQ];
@@ -225,6 +282,10 @@ __global__ void __launch_bounds__(256) k_attn(AttnArgs a) {
     }
 #pragma unroll
     for (int r = 0; r < NQ; ++r) {
+      // DFlash2ではキャッシュ窓の左端がブロック内の照会位置ごとに進む。
+      if constexpr (kDFlash2)
+        if (j < nctx && nctx - j + r >= a.window)
+          continue;
       const float sc = wsum(qv[r].x * kk.x + qv[r].y * kk.y + qv[r].z * kk.z +
                             qv[r].w * kk.w) *
                        scale;
@@ -239,7 +300,7 @@ __global__ void __launch_bounds__(256) k_attn(AttnArgs a) {
     }
   }
   __shared__ float sm[8][NQ][2];
-  __shared__ float so[8][4][kHead];
+  __shared__ float so[8][kRowsPerMerge][kHead];
 #pragma unroll
   for (int r = 0; r < NQ; ++r) {
     if (l == 0) {
@@ -247,21 +308,27 @@ __global__ void __launch_bounds__(256) k_attn(AttnArgs a) {
       sm[w][r][1] = s[r];
     }
   }
-  float* ws = a.ws + ((size_t)h * nsplits + split) * NQ * (kHead + 2);
-  for (int half = 0; half < 2; ++half) {
+  // 縮約とワーク領域は従来どおり8位置のストライドを使う。
+  float* ws = a.ws + ((size_t)h * nsplits + split) * kBlock * (kHead + 2);
+  for (int half = 0; half * kRowsPerMerge < NQ; ++half) {
     if (half > 0)
       __syncthreads();
+    int half_rows = kRowsPerMerge;
+    if constexpr (NQ % kRowsPerMerge != 0) {
+      if (half == NQ / kRowsPerMerge)
+        half_rows = NQ % kRowsPerMerge;
+    }
 #pragma unroll
-    for (int ri = 0; ri < 4; ++ri) {
-      const int r = half * 4 + ri;
+    for (int ri = 0; ri < half_rows; ++ri) {
+      const int r = half * kRowsPerMerge + ri;
       so[w][ri][4 * l] = o[r].x;
       so[w][ri][4 * l + 1] = o[r].y;
       so[w][ri][4 * l + 2] = o[r].z;
       so[w][ri][4 * l + 3] = o[r].w;
     }
     __syncthreads();
-    for (int e = threadIdx.x; e < 4 * kHead; e += 256) {
-      const int ri = e / kHead, r = half * 4 + ri, d = e % kHead;
+    for (int e = threadIdx.x; e < half_rows * kHead; e += 256) {
+      const int ri = e / kHead, r = half * kRowsPerMerge + ri, d = e % kHead;
       float mm = -INFINITY;
       for (int x = 0; x < 8; ++x)
         mm = fmaxf(mm, sm[x][r][0]);
@@ -280,6 +347,7 @@ __global__ void __launch_bounds__(256) k_attn(AttnArgs a) {
     }
   }
 }
+template<int Heads = kHeads>
 __global__ void __launch_bounds__(128) k_attn_combine(AttnArgs a) {
   constexpr int NQ = kBlock;
   const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
@@ -297,7 +365,11 @@ __global__ void __launch_bounds__(128) k_attn_combine(AttnArgs a) {
     ss += e[1] * f;
     oo += e[2 + d] * f;
   }
-  a.out16[(size_t)r * kQ + h * kHead + d] = (_Float16)(oo / ss);
+  const auto index = (size_t)r * Heads * kHead + h * kHead + d;
+  if constexpr (Heads == kDFlash2Heads)
+    a.dflash2_out[index] = oo / ss;
+  else
+    a.out16[index] = (_Float16)(oo / ss);
 }
 
 // ---- residual + norm
@@ -368,6 +440,112 @@ __global__ void __launch_bounds__(256) k_joint(MarkovArgs a) {
   if (l == 0)
     a.joint[row] = acc + a.bj[row];
 }
+
+constexpr int kJointGroups = kJoint / dense_w3::kGroup;
+constexpr int kJointPitch = kJointGroups + 1;
+static_assert(kJoint % dense_w3::kGroup == 0);
+
+__global__ void __launch_bounds__(256)
+    k_pack_markov_joint_w3(const std::uint16_t* __restrict__ source,
+                           dense_w3::Block* __restrict__ dest) {
+  constexpr int kWave = 32;
+  constexpr int kGroups = kJointGroups * 3 * kRank;
+  const int lane = threadIdx.x % kWave;
+  const int group = (blockIdx.x * blockDim.x + threadIdx.x) / kWave;
+  if (group >= kGroups)
+    return;
+  const float value = bf16f(source[group * kWave + lane]);
+  float low = value, high = value;
+  for (int shift = kWave / 2; shift; shift /= 2) {
+    low = fminf(low, __shfl_xor(low, shift, kWave));
+    high = fmaxf(high, __shfl_xor(high, shift, kWave));
+  }
+  const float span = fmaxf(high / 3.f, -low / 4.f);
+  float step = span;
+  if (span > 0.f) {
+    constexpr float factors[] = {1.f, 0.875f, 0.75f, 0.625f};
+    float best = INFINITY;
+#pragma unroll
+    for (float factor : factors) {
+      const float candidate = span * factor;
+      const int q = dense_w3::Quantize(value, 1.f / candidate);
+      const float error = value - candidate * q;
+      const float loss = __shfl(wsum(error * error), 0, kWave);
+      if (loss < best) {
+        best = loss;
+        step = candidate;
+      }
+    }
+  }
+  const auto q = static_cast<std::uint32_t>(
+      dense_w3::Quantize(value, step > 0.f ? 1.f / step : 0.f) + 4);
+  const std::uint32_t quartet = q | (__shfl_down(q, 1, kWave) << 3) |
+      (__shfl_down(q, 2, kWave) << 6) | (__shfl_down(q, 3, kWave) << 9);
+  const auto a = __shfl(quartet, 0, kWave);
+  const auto b = __shfl(quartet, 4, kWave);
+  const auto c = __shfl(quartet, 8, kWave);
+  const auto d = __shfl(quartet, 12, kWave);
+  const auto e = __shfl(quartet, 16, kWave);
+  const auto f = __shfl(quartet, 20, kWave);
+  const auto g = __shfl(quartet, 24, kWave);
+  const auto h = __shfl(quartet, 28, kWave);
+  if (lane == 0)
+    dest[group] = dense_w3::PackQuartets(step, a, b, c, d, e, f, g, h);
+}
+
+template<std::size_t Quad>
+__device__ __forceinline__ void JointW3Accumulate(const dense_w3::Block& w,
+                                                   const float* input,
+                                                   float4& sum) {
+  const char4 values = __builtin_bit_cast(char4, dense_w3::Expand<Quad>(w));
+  const float* offset = input + (Quad * 4) * kJointPitch;
+  sum.x = fmaf(values.x, offset[0], sum.x);
+  sum.y = fmaf(values.y, offset[kJointPitch], sum.y);
+  sum.z = fmaf(values.z, offset[2 * kJointPitch], sum.z);
+  sum.w = fmaf(values.w, offset[3 * kJointPitch], sum.w);
+}
+
+template<std::size_t... Quads>
+__device__ __forceinline__ float JointW3Dot(const dense_w3::Block& w,
+                                            const float* input,
+                                            std::index_sequence<Quads...>) {
+  float4 sum{0.f, 0.f, 0.f, 0.f};
+  (JointW3Accumulate<Quads>(w, input, sum), ...);
+  return (sum.x + sum.y) + (sum.z + sum.w);
+}
+
+__global__ void __launch_bounds__(256)
+    k_joint_w3(MarkovArgs a, const dense_w3::Block* __restrict__ packed) {
+  // 1列のパディングで、入力を格納するときとグループを読むときの両方で
+  // wave内の隣接レーンが異なるLDSバンクを使う。
+  __shared__ float input[dense_w3::kGroup * kJointPitch];
+  const auto* w1 = a.w1 + static_cast<size_t>(*a.prev) * kRank;
+  const auto* hi = a.h + static_cast<size_t>(a.row) * kEmbd;
+  for (int col = threadIdx.x; col < kJoint; col += blockDim.x) {
+    const float value = col < kRank ? a.state[col]
+        : col < 2 * kRank ? bf16f(w1[col - kRank])
+        : col < 2 * kRank + kEmbd ? hi[col - 2 * kRank]
+                                  : a.f[col - 2 * kRank - kEmbd];
+    input[col % dense_w3::kGroup * kJointPitch + col / dense_w3::kGroup] = value;
+  }
+  __syncthreads();
+  const int row = blockIdx.x * 8 + threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  const auto* weights = packed + static_cast<size_t>(row) * kJointGroups;
+  float result = 0.f;
+#pragma unroll 1
+  for (int group = lane; group < kJointGroups; group += 32) {
+    const dense_w3::Block weight = weights[group];
+    const float dot = JointW3Dot(
+        weight, input + group,
+        std::make_index_sequence<dense_w3::kGroup / 4>{});
+    result = fmaf(weight.scale, dot, result);
+  }
+  result = wsum(result);
+  if (lane == 0)
+    a.joint[row] = result + a.bj[row];
+}
+
 // state update (one block of 256): gate | cand | latent chunks
 __global__ void __launch_bounds__(256) k_state(MarkovArgs a, float* lat) {
   const int i = threadIdx.x;
@@ -406,7 +584,7 @@ struct Gemv8Set {  // up to three matrices of the same input, one launch
   const uint8_t* w[3];
   float* y[3];
   int m[3];
-  int blocks[3];  // row blocks of 32 of each
+  int blocks[3];  // row blocks of 16 of each
   int n;
 };
 // Row-wise squared L2 norms of BF16 [rows][256], 8 rows per 256-thread block.
@@ -445,6 +623,46 @@ __global__ void __launch_bounds__(256)
     q[(size_t)j * n + r] = (int8_t)__float2int_rn(bf16f(row[j]) * inv);
   scale[r] = sc;
 }
+// 隣接4語彙の3 bit重みを1ワードに格納し、推論時の語彙方向を連続化する。
+__global__ void __launch_bounds__(256)
+    k_quant_pt_w3_bf16(const std::uint16_t* __restrict__ src, int n,
+                       std::uint16_t* __restrict__ q,
+                       float* __restrict__ scales) {
+  constexpr int kRows = 4;
+  constexpr int kBits = 3;
+  constexpr int kCodeZero = 4;
+  constexpr int kCodeMax = 3;
+  const int group = blockIdx.x * blockDim.x + threadIdx.x;
+  const int groups = n / kRows;
+  if (group >= groups)
+    return;
+  float inv[kRows];
+#pragma unroll
+  for (int i = 0; i < kRows; ++i) {
+    const int r = group * kRows + i;
+    const auto* row = src + static_cast<size_t>(r) * kRank;
+    float positive = 0.f, negative = 0.f;
+    for (int j = 0; j < kRank; ++j) {
+      const float value = bf16f(row[j]);
+      positive = fmaxf(positive, value);
+      negative = fmaxf(negative, -value);
+    }
+    const float scale = fmaxf(positive / kCodeMax, negative / kCodeZero);
+    scales[r] = scale;
+    inv[i] = scale > 0.f ? 1.f / scale : 0.f;
+  }
+  const auto* rows = src + static_cast<size_t>(group * kRows) * kRank;
+  for (int j = 0; j < kRank; ++j) {
+    unsigned packed = 0;
+#pragma unroll
+    for (int i = 0; i < kRows; ++i) {
+      const int rounded = __float2int_rn(bf16f(rows[i * kRank + j]) * inv[i]);
+      const int code = max(-kCodeZero, min(kCodeMax, rounded)) + kCodeZero;
+      packed |= static_cast<unsigned>(code) << (i * kBits);
+    }
+    q[static_cast<size_t>(j) * groups + group] = static_cast<std::uint16_t>(packed);
+  }
+}
 // int8 table with one scale per row r (over the 256 ranks)
 __global__ void __launch_bounds__(256)
     k_quant_pt(const float* __restrict__ src, int n, int8_t* __restrict__ q,
@@ -462,9 +680,22 @@ __global__ void __launch_bounds__(256)
 }
 // k_lr_logits from the int8 table: four rows per thread, shared across NS
 // sessions so `pt` (16 MB) is read once per Markov step.
-template<int NS>
+template<bool Packed>
+__device__ __forceinline__ char4 LoadMarkovWeights(const void* pt, int j, int n,
+                                                   int r) {
+  if constexpr (Packed) {
+    const auto* words = static_cast<const std::uint16_t*>(pt);
+    const auto codes = words[static_cast<size_t>(j) * (n / 4) + r / 4];
+    return __builtin_bit_cast(char4, w3x::ExpandFourCodes(codes));
+  } else {
+    const auto* bytes = static_cast<const std::int8_t*>(pt);
+    return *reinterpret_cast<const char4*>(bytes + static_cast<size_t>(j) * n + r);
+  }
+}
+
+template<int NS, bool Packed>
 __global__ void __launch_bounds__(256)
-    k_lr_logits8_batch(const int8_t* __restrict__ pt,
+    k_lr_logits8_batch(const void* __restrict__ pt,
                        const float* __restrict__ ps,
                        const float* __restrict__ cb, LrBatch batch, int n) {
   __shared__ float sl[NS][kRank];
@@ -480,7 +711,7 @@ __global__ void __launch_bounds__(256)
     float a[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll 16
     for (int j = 0; j < kRank; ++j) {
-      const char4 p = *(const char4*)(pt + (size_t)j * n + r);
+      const char4 p = LoadMarkovWeights<Packed>(pt, j, n, r);
       const float l = sl[0][j];
       a[0] += (float)p.x * l;
       a[1] += (float)p.y * l;
@@ -502,7 +733,7 @@ __global__ void __launch_bounds__(256)
       a[s][i] = 0.f;
 #pragma unroll 8
   for (int j = 0; j < kRank; ++j) {
-    const char4 p = *(const char4*)(pt + (size_t)j * n + r);
+    const char4 p = LoadMarkovWeights<Packed>(pt, j, n, r);
     const float p0 = (float)p.x, p1 = (float)p.y, p2 = (float)p.z,
                 p3 = (float)p.w;
 #pragma unroll
@@ -579,7 +810,7 @@ __global__ void __launch_bounds__(256)
 
 // Int8 WMMA Q8_0 GEMM: 16 output rows per block, NW waves split K/32 in
 // lockstep, reading each weight block once across all NTILES x 16 token rows.
-template<int NW, int NTILES, int MAX_I>
+template<int NW, int NTILES, int MAX_I, bool Packed>
 __global__ void __launch_bounds__(NW * 32)
     k_gemv_wmma(Gemv8Set set, int K, const v4i* __restrict__ qa,
                 const float* __restrict__ qs, int nrows) {
@@ -595,8 +826,6 @@ __global__ void __launch_bounds__(NW * 32)
   float* __restrict__ y = set.y[mi];
   const int r0 = by * 16;
   const int nb = K / 32;
-  const size_t rb = (size_t)nb * 34;
-  const uint8_t* Wrow = W + (size_t)(r0 + c16) * rb;
 
   float acc[NTILES][MAX_I];
 #pragma unroll
@@ -607,10 +836,30 @@ __global__ void __launch_bounds__(NW * 32)
 
   const v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
   for (int b = wave; b < nb; b += NW) {
-    const uint8_t* pu = Wrow + (size_t)b * 34;
-    const float dw = __half2float(*(const __half*)pu);
-    const v4i w0 = *(const v4i_a2*)(pu + 2);
-    const v4i w1 = *(const v4i_a2*)(pu + 18);
+    float dw;
+    v4i w0, w1;
+    if constexpr (Packed) {
+      // 連続する16出力の圧縮データを1回読み、このwaveの候補行で使う。
+      const auto* tile = reinterpret_cast<const dense_w3::Block*>(W) +
+                         static_cast<size_t>(r0) * nb;
+      const dense_w3::Block block = tile[b * 16 + c16];
+      dw = block.scale;
+      w0 = {static_cast<int>(dense_w3::Expand<0>(block)),
+            static_cast<int>(dense_w3::Expand<1>(block)),
+            static_cast<int>(dense_w3::Expand<2>(block)),
+            static_cast<int>(dense_w3::Expand<3>(block))};
+      w1 = {static_cast<int>(dense_w3::Expand<4>(block)),
+            static_cast<int>(dense_w3::Expand<5>(block)),
+            static_cast<int>(dense_w3::Expand<6>(block)),
+            static_cast<int>(dense_w3::Expand<7>(block))};
+    } else {
+      const size_t rb = static_cast<size_t>(nb) * 34;
+      const uint8_t* Wrow = W + static_cast<size_t>(r0 + c16) * rb;
+      const uint8_t* pu = Wrow + (size_t)b * 34;
+      dw = __half2float(*(const __half*)pu);
+      w0 = *(const v4i_a2*)(pu + 2);
+      w1 = *(const v4i_a2*)(pu + 18);
+    }
 #pragma unroll
     for (int t = 0; t < NTILES; ++t) {
       const size_t qbase = ((size_t)t * nb + b) * 32 + c16;
@@ -653,6 +902,23 @@ __global__ void __launch_bounds__(NW * 32)
       }
     }
   }
+}
+
+__global__ void __launch_bounds__(256)
+    k_pack_w3_tiles(const std::uint8_t* __restrict__ q8, const int* ids,
+                    dense_w3::Block* __restrict__ packed, int rows, int blocks) {
+  constexpr int kRows = 16;
+  constexpr int kWave = 32;
+  constexpr int kQ8Bytes = 34;
+  const size_t item = (static_cast<size_t>(blockIdx.x) * blockDim.x +
+                       threadIdx.x) / kWave;
+  if (item >= static_cast<size_t>(rows) * blocks)
+    return;
+  const int row = (item / (blocks * kRows)) * kRows + item % kRows;
+  const int block = (item / kRows) % blocks;
+  const int source = ids ? ids[row] : row;
+  dense_w3::PackQ8Wave(q8 + (static_cast<size_t>(source) * blocks + block) * kQ8Bytes,
+                      packed + item);
 }
 
 // ---- coupled sampling over contiguous chunks
@@ -876,11 +1142,228 @@ __global__ void __launch_bounds__(256)
     d[i] = s[i];
 }
 
+// Shared low-rank projection of the last Inkling loop-state row.
+__global__ void __launch_bounds__(256)
+    k_loop_head_input(const float* features, const float* anchor_embedding,
+                      const _Float16* weights, const _Float16* bias,
+                      const float* projected_features, float* hidden) {
+  __shared__ float red[8];
+  const int out = blockIdx.x;
+  float sum = 0.f;
+  const _Float16* w = weights + static_cast<size_t>(out) * 9216;
+  const int start = projected_features != nullptr ? kLoopHeadFeatureWidth : 0;
+  for (int i = start + threadIdx.x; i < kLoopHeadInputWidth; i += blockDim.x) {
+    const LoopHeadInputAddress address = LoopHeadInputAt(i);
+    const float value = address.part == LoopHeadInputPart::kFeature
+                            ? features[address.offset]
+                            : anchor_embedding[address.offset];
+    sum += __half2float(w[i]) * value;
+  }
+  const float total = bsum256(sum, red);
+  if (threadIdx.x == 0)
+    hidden[out] = fmaxf(total + (projected_features ? projected_features[out] : 0.f) +
+                           __half2float(bias[out]), 0.f);
+}
+
+__global__ void __launch_bounds__(256)
+    k_loop_head_project_features(const float* features, const _Float16* weights,
+                                 float* projected) {
+  __shared__ float red[8];
+  const float* input = features + static_cast<size_t>(blockIdx.y) * kLoopHeadFeatureWidth;
+  const _Float16* w = weights + static_cast<size_t>(blockIdx.x) * kLoopHeadInputWidth;
+  float sum = 0.f;
+  for (int i = threadIdx.x; i < kLoopHeadFeatureWidth; i += blockDim.x)
+    sum += __half2float(w[i]) * input[i];
+  const float total = bsum256(sum, red);
+  if (threadIdx.x == 0)
+    projected[blockIdx.y * kLoopHeadRank + blockIdx.x] = total;
+}
+
+__global__ void __launch_bounds__(128)
+    k_loop_head_horizon(const float* hidden, const _Float16* weights,
+                        const _Float16* bias, float* horizons) {
+  __shared__ float red[4];
+  const int out = blockIdx.x;
+  const int horizon = blockIdx.y;
+  const _Float16* w = weights + (static_cast<size_t>(horizon) * 128 + out) * 128;
+  float sum = 0.f;
+  for (int i = threadIdx.x; i < 128; i += blockDim.x)
+    sum += __half2float(w[i]) * hidden[i];
+  const float total = bsum128(sum, red);
+  if (threadIdx.x == 0)
+    horizons[static_cast<size_t>(horizon) * 128 + out] =
+        fmaxf(total + __half2float(bias[horizon * 128 + out]), 0.f);
+}
+
+__device__ __forceinline__ void loop_classify(
+    const uint8_t* weights, const _Float16* bias, const float* horizons,
+    int token, int lane, int active_horizons, float (&scores)[7]) {
+  const uint8_t* row = weights + static_cast<size_t>(token) * 136;
+  float sums[7]{};
+#pragma unroll
+  for (int block = 0; block < 4; ++block) {
+    const uint8_t* qblock = row + block * 34;
+    const float scale = __half2float(*reinterpret_cast<const __half*>(qblock));
+    const float weight = scale * static_cast<float>(
+                                     static_cast<int8_t>(qblock[2 + lane]));
+#pragma unroll
+    for (int h = 0; h < active_horizons; ++h)
+      sums[h] += weight * horizons[static_cast<size_t>(h) * 128 + block * 32 + lane];
+  }
+#pragma unroll
+  for (int h = 0; h < active_horizons; ++h)
+    scores[h] = wsum(sums[h]) + __half2float(bias[token]);
+}
+
+__global__ void __launch_bounds__(128)
+    k_loop_head_vocab(const uint8_t* weights, const _Float16* bias,
+                      const float* horizons, int classes, int active_horizons,
+                      float* logits) {
+  const int lane = threadIdx.x % 32;
+  const int token = blockIdx.x * 4 + threadIdx.x / 32;
+  if (token >= classes)
+    return;
+  float scores[7];
+  loop_classify(weights, bias, horizons, token, lane, active_horizons, scores);
+#pragma unroll
+  for (int h = 0; h < active_horizons; ++h) {
+    if (lane == 0)
+      logits[static_cast<size_t>(h) * classes + token] = scores[h];
+  }
+}
+
+// 分類スコアをLDSに留め、候補32件ごとの要約だけを出力する。
+__global__ void __launch_bounds__(128)
+    k_loop_head_vocab_partial(const uint8_t* weights, const _Float16* bias,
+                              const float* horizons, int classes, int active_horizons,
+                              LoopHeadPartial* partials) {
+  __shared__ float tile[7][kLoopHeadTile];
+  const int warp = threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  const int first = blockIdx.x * kLoopHeadTile;
+  for (int i = warp; i < kLoopHeadTile; i += 4) {
+    float scores[7];
+    if (first + i < classes)
+      loop_classify(weights, bias, horizons, first + i, lane, active_horizons, scores);
+    if (lane == 0)
+      for (int h = 0; h < active_horizons; ++h)
+        tile[h][i] = first + i < classes ? scores[h] : -INFINITY;
+  }
+  __syncthreads();
+  for (int h = warp; h < active_horizons; h += 4) {
+    const float value = tile[h][lane];
+    float maximum = value;
+    for (int delta = 16; delta > 0; delta >>= 1)
+      maximum = fmaxf(maximum, __shfl_xor(maximum, delta, 32));
+    int index = first + lane < classes && value == maximum
+                    ? first + lane : classes;
+    for (int delta = 16; delta > 0; delta >>= 1)
+      index = min(index, __shfl_xor(index, delta, 32));
+    // NaNと+Infは全体の信頼度を無効にする。-Infの寄与はゼロ。
+    float term = 0.f;
+    if (isnan(value) || value == INFINITY)
+      term = value;
+    else if (isfinite(value))
+      term = __expf(value - maximum);
+    const float sum = wsum(term);
+    if (lane == 0)
+      partials[h * gridDim.x + blockIdx.x] = {maximum, sum, index};
+  }
+}
+
+template <bool Partial>
+__global__ void __launch_bounds__(256)
+    k_loop_head_select(const float* logits, const LoopHeadPartial* partials,
+                       int classes, int width, const int* class_map,
+                       int* tokens, float* confidence) {
+  __shared__ float warp_max[8];
+  __shared__ float warp_sum[8];
+  __shared__ int warp_index[8];
+  const int horizon = blockIdx.x;
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  const size_t start = static_cast<size_t>(horizon) * width;
+  float best = -INFINITY;
+  int index = classes;
+  for (int i = threadIdx.x; i < width; i += blockDim.x) {
+    const float value = Partial ? partials[start + i].maximum : logits[start + i];
+    const int candidate = Partial ? partials[start + i].index : i;
+    if (value > best || (value == best && candidate < index)) {
+      best = value;
+      index = candidate;
+    }
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const float other_value = __shfl_xor(best, offset, 32);
+    const int other_index = __shfl_xor(index, offset, 32);
+    if (other_value > best ||
+        (other_value == best && other_index < index)) {
+      best = other_value;
+      index = other_index;
+    }
+  }
+  if (lane == 0) {
+    warp_max[warp] = best;
+    warp_index[warp] = index;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float block_best = -INFINITY;
+    int block_index = classes;
+    for (int w = 0; w < 8; ++w)
+      if (warp_max[w] > block_best ||
+          (warp_max[w] == block_best && warp_index[w] < block_index)) {
+        block_best = warp_max[w];
+        block_index = warp_index[w];
+      }
+    warp_max[0] = block_best;
+    warp_index[0] = block_index;
+  }
+  __syncthreads();
+  const float maximum = warp_max[0];
+  float sum = 0.f;
+  for (int i = threadIdx.x; i < width; i += blockDim.x) {
+    if constexpr (Partial) {
+      const auto p = partials[start + i];
+      if (p.sum != 0.f)
+        sum += p.sum * __expf(p.maximum - maximum);
+    } else {
+      sum += __expf(logits[start + i] - maximum);
+    }
+  }
+  sum = wsum(sum);
+  if (lane == 0)
+    warp_sum[warp] = sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float total = 0.f;
+    for (int w = 0; w < 8; ++w)
+      total += warp_sum[w];
+    const bool valid = warp_index[0] < classes && total > 0.f &&
+                       isfinite(total);
+    tokens[horizon] = class_map[valid ? warp_index[0] : classes - 1];
+    confidence[horizon] = valid ? 1.f / total : 0.f;
+  }
+}
+
 }  // namespace
 
 void Mix(hipStream_t s, const MixArgs& a) {
-  k_mix<<<dim3(a.n, 4), 256, 0, s>>>(a);
+  k_mix<false><<<dim3(a.n, 4), 256, 0, s>>>(a, 0, 0, nullptr, nullptr);
   Chk("mix");
+}
+void MixLivePrefillRows(hipStream_t s, const MixArgs& a,
+                        int first_window_0, int first_window_2) {
+  const int blocks = 3 * a.n - first_window_0 - first_window_2 + 1;
+  k_mix<true><<<blocks, 256, 0, s>>>(
+      a, first_window_0, first_window_2, nullptr, nullptr);
+  Chk("mix_live_prefill");
+}
+void MixDeferredPrefillWindowRows(hipStream_t s, const MixArgs& a,
+                                  _Float16* window_0, _Float16* window_2) {
+  k_mix<true, true><<<3 * a.n + 1, 256, 0, s>>>(a, 0, 0, window_0, window_2);
+  Chk("mix_deferred_prefill_window");
 }
 void KvStore(hipStream_t s, const KvStoreArgs& a) {
   k_kv_store<<<dim3(a.n, kKvHeads), 64, 0, s>>>(a);
@@ -895,14 +1378,36 @@ void Embed(hipStream_t s, const void* token_embd, const float* tok_norm,
 }
 void QkNormRope(hipStream_t s, float* q, float* k, const float* qnorm,
                 const float* knorm, const int* pos, float theta, float eps) {
-  k_qk<<<dim3(kBlock, kHeads + kKvHeads), 64, 0, s>>>(q, k, qnorm, knorm, pos,
-                                                      theta, eps);
+  k_qk<kHeads><<<dim3(kBlock, kHeads + kKvHeads), 64, 0, s>>>(q, k, qnorm, knorm, pos,
+                                                             theta, eps);
   Chk("qk");
 }
+void DFlash2QkNormRope(hipStream_t s, float* q, float* k, const float* qnorm,
+                       const float* knorm, const int* pos, float theta, float eps) {
+  k_qk<kDFlash2Heads><<<dim3(kBlock, kDFlash2Heads + kKvHeads), 64, 0, s>>>(
+      q, k, qnorm, knorm, pos, theta, eps);
+  Chk("DFlash2 qk");
+}
 void Attn(hipStream_t s, const AttnArgs& a) {
-  k_attn<<<dim3(kHeads, a.nsplits), 256, 0, s>>>(a);
-  k_attn_combine<<<dim3(kHeads, kBlock), 128, 0, s>>>(a);
+  if (a.query_rows < 1 || a.query_rows > kBlock)
+    throw std::runtime_error("inkling2 dspark: attention query rows out of range");
+  const dim3 grid(kHeads, a.nsplits);
+  if (a.query_rows <= 2)
+    k_attn<2><<<grid, 256, 0, s>>>(a);
+  else if (a.query_rows <= 4)
+    k_attn<4><<<grid, 256, 0, s>>>(a);
+  else if (a.query_rows <= 6)
+    k_attn<6><<<grid, 256, 0, s>>>(a);
+  else
+    k_attn<kBlock><<<grid, 256, 0, s>>>(a);
+  k_attn_combine<kHeads><<<dim3(kHeads, a.query_rows), 128, 0, s>>>(a);
   Chk("attn");
+}
+void DFlash2Attn(hipStream_t s, const AttnArgs& a) {
+  const dim3 grid(kDFlash2Heads, kDFlash2AttnSplits);
+  k_attn<kBlock, kDFlash2Heads><<<grid, 256, 0, s>>>(a);
+  k_attn_combine<kDFlash2Heads><<<dim3(kDFlash2Heads, kBlock), 128, 0, s>>>(a);
+  Chk("DFlash2 attn");
 }
 void AddNorm(hipStream_t s, float* x, const float* y, const float* w, float* h,
              _Float16* h16, int n, float eps) {
@@ -920,6 +1425,20 @@ void MarkovStep(hipStream_t s, const MarkovArgs& a) {
   k_joint<<<3 * kRank / 8, 256, 0, s>>>(a);
   k_state<<<1, 256, 0, s>>>(a, lat);
   Chk("markov");
+}
+void PackMarkovJointW3(hipStream_t s, const std::uint16_t* bf16, void* packed) {
+  constexpr int kThreads = 256;
+  constexpr int kGroups = kJointGroups * 3 * kRank;
+  constexpr int kWaves = kThreads / dense_w3::kGroup;
+  k_pack_markov_joint_w3<<<(kGroups + kWaves - 1) / kWaves, kThreads, 0, s>>>(
+      bf16, static_cast<dense_w3::Block*>(packed));
+  Chk("pack Markov joint W3");
+}
+void MarkovStepW3(hipStream_t s, const MarkovArgs& a, const void* packed) {
+  k_joint_w3<<<3 * kRank / 8, 256, 0, s>>>(
+      a, static_cast<const dense_w3::Block*>(packed));
+  k_state<<<1, 256, 0, s>>>(a, a.joint + 3 * kRank);
+  Chk("markov w3");
 }
 void LrLogits(hipStream_t s, const _Float16* pt, const float* cb,
               const float* base, const float* lat, float* logits, int n) {
@@ -939,18 +1458,37 @@ void QuantPtBf16(hipStream_t s, const uint16_t* src, int n, int8_t* q,
   k_quant_pt_bf16<<<(n + 255) / 256, 256, 0, s>>>(src, n, q, scale);
   Chk("quant pt bf16");
 }
+void QuantPtW3Bf16(hipStream_t s, const std::uint16_t* src, int n,
+                   std::uint16_t* q, float* scale) {
+  if (n <= 0 || n % 4 != 0)
+    throw std::invalid_argument("inkling2 dspark: W3 Markov requires a positive multiple of four rows");
+  constexpr int kThreads = 256;
+  k_quant_pt_w3_bf16<<<(n / 4 + kThreads - 1) / kThreads, kThreads, 0, s>>>(
+      src, n, q, scale);
+  Chk("quant pt w3 bf16");
+}
+template<bool Packed>
+static void LrLogitsBatch(hipStream_t s, const void* pt, const float* ps,
+                          const float* cb, const LrBatch& batch, int n) {
+  constexpr int kThreads = 256;
+  const int grid = (n / 4 + kThreads - 1) / kThreads;
+  if (batch.count <= 1)
+    k_lr_logits8_batch<1, Packed><<<grid, kThreads, 0, s>>>(pt, ps, cb, batch, n);
+  else if (batch.count <= 2)
+    k_lr_logits8_batch<2, Packed><<<grid, kThreads, 0, s>>>(pt, ps, cb, batch, n);
+  else if (batch.count <= 4)
+    k_lr_logits8_batch<4, Packed><<<grid, kThreads, 0, s>>>(pt, ps, cb, batch, n);
+  else
+    k_lr_logits8_batch<8, Packed><<<grid, kThreads, 0, s>>>(pt, ps, cb, batch, n);
+  Chk("lr logits");
+}
 void LrLogits8Batch(hipStream_t s, const int8_t* pt, const float* ps,
                     const float* cb, const LrBatch& batch, int n) {
-  const int grid = (n / 4 + 255) / 256;
-  if (batch.count <= 1)
-    k_lr_logits8_batch<1><<<grid, 256, 0, s>>>(pt, ps, cb, batch, n);
-  else if (batch.count <= 2)
-    k_lr_logits8_batch<2><<<grid, 256, 0, s>>>(pt, ps, cb, batch, n);
-  else if (batch.count <= 4)
-    k_lr_logits8_batch<4><<<grid, 256, 0, s>>>(pt, ps, cb, batch, n);
-  else
-    k_lr_logits8_batch<8><<<grid, 256, 0, s>>>(pt, ps, cb, batch, n);
-  Chk("lr logits");
+  LrLogitsBatch<false>(s, pt, ps, cb, batch, n);
+}
+void LrLogitsW3Batch(hipStream_t s, const std::uint16_t* pt, const float* ps,
+                     const float* cb, const LrBatch& batch, int n) {
+  LrLogitsBatch<true>(s, pt, ps, cb, batch, n);
 }
 void LrLogits8(hipStream_t s, const int8_t* pt, const float* ps,
                const float* cb, const float* base, const float* lat,
@@ -969,9 +1507,10 @@ void Argmax(hipStream_t s, const float* logits, int n, const int* map,
   k_argmax2<<<1, 32, 0, s>>>(ws, nb, map, tokens, row, prev, conf);
   Chk("argmax");
 }
-void Gemv8N(hipStream_t s, int n, const void* const* w, const int* m, int k,
-            const _Float16* x, float* const* y, int nrows, void* qa,
-            float* qs) {
+template<bool Packed>
+static void GemvN(hipStream_t s, int n, const void* const* w, const int* m,
+                  int k, const _Float16* x, float* const* y, int nrows,
+                  void* qa, float* qs, bool short_accumulators) {
   if (nrows < 1 || nrows > 64 || k % 32 != 0)
     throw std::runtime_error("inkling2 dspark: gemv8 shape");
   Gemv8Set set{};
@@ -991,21 +1530,56 @@ void Gemv8N(hipStream_t s, int n, const void* const* w, const int* m, int k,
   v4i* qap = static_cast<v4i*>(qa);
   k_quant_q8<<<(qwarps + 7) / 8, 256, 0, s>>>(x, nrows, k, qap, qs);
   constexpr int NW = 4;
-  if (nrows <= 8)
-    k_gemv_wmma<NW, 1, 4><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
+  // 同じ整数WMMAの出力から、有効な位置に必要な蓄積と縮約だけを行う。
+  if (short_accumulators && nrows <= 2)
+    k_gemv_wmma<NW, 1, 1, Packed><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
+  else if (short_accumulators && nrows <= 4)
+    k_gemv_wmma<NW, 1, 2, Packed><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
+  else if (short_accumulators && nrows <= 6)
+    k_gemv_wmma<NW, 1, 3, Packed><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
+  else if (nrows <= 8)
+    k_gemv_wmma<NW, 1, 4, Packed><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
   else if (nrows <= 16)
-    k_gemv_wmma<NW, 1, 8><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
+    k_gemv_wmma<NW, 1, 8, Packed><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
   else if (nrows <= 32)
-    k_gemv_wmma<NW, 2, 8><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
+    k_gemv_wmma<NW, 2, 8, Packed><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
   else if (nrows <= 48)
-    k_gemv_wmma<NW, 3, 8><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
+    k_gemv_wmma<NW, 3, 8, Packed><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
   else
-    k_gemv_wmma<NW, 4, 8><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
+    k_gemv_wmma<NW, 4, 8, Packed><<<blocks, NW * 32, 0, s>>>(set, k, qap, qs, nrows);
   Chk("gemv8");
 }
+void Gemv8N(hipStream_t s, int n, const void* const* w, const int* m, int k,
+            const _Float16* x, float* const* y, int nrows, void* qa,
+            float* qs, bool short_accumulators) {
+  GemvN<false>(s, n, w, m, k, x, y, nrows, qa, qs, short_accumulators);
+}
 void Gemv8(hipStream_t s, const void* w, int m, int k, const _Float16* x,
-           float* y, int nrows, void* qa, float* qs) {
-  Gemv8N(s, 1, &w, &m, k, x, &y, nrows, qa, qs);
+           float* y, int nrows, void* qa, float* qs, bool short_accumulators) {
+  Gemv8N(s, 1, &w, &m, k, x, &y, nrows, qa, qs, short_accumulators);
+}
+void GemvW3N(hipStream_t s, int n, const void* const* w, const int* m, int k,
+              const _Float16* x, float* const* y, int nrows, void* qa,
+              float* qs, bool short_accumulators) {
+  GemvN<true>(s, n, w, m, k, x, y, nrows, qa, qs, short_accumulators);
+}
+void GemvW3(hipStream_t s, const void* w, int m, int k, const _Float16* x,
+             float* y, int nrows, void* qa, float* qs,
+             bool short_accumulators) {
+  GemvW3N(s, 1, &w, &m, k, x, &y, nrows, qa, qs, short_accumulators);
+}
+void PackW3Tiles(hipStream_t s, const void* q8, const int* ids, void* packed,
+                  int rows, int cols) {
+  if (rows <= 0 || rows % 16 || cols <= 0 || cols % 32)
+    throw std::invalid_argument("inkling2 dspark: W3 weights require 16-row, 32-column tiles");
+  constexpr int kThreads = 256;
+  constexpr int kWaves = kThreads / 32;
+  const int blocks = cols / 32;
+  k_pack_w3_tiles<<<(static_cast<size_t>(rows) * blocks + kWaves - 1) / kWaves,
+                     kThreads, 0, s>>>(
+      static_cast<const std::uint8_t*>(q8), ids,
+      static_cast<dense_w3::Block*>(packed), rows, blocks);
+  Chk("pack w3 tiles");
 }
 void CoupledSample(hipStream_t s, const float* logits, int n, const int* map,
                    float softcap, float temperature, float min_p, float u,
@@ -1032,6 +1606,54 @@ void GatherQ8Rows(hipStream_t s, const void* src, const int* ids, int n,
   k_gather_q8<<<n, 256, 0, s>>>(static_cast<const uint8_t*>(src), ids, n,
                                 static_cast<uint8_t*>(dst));
   Chk("gather");
+}
+void LoopHead(hipStream_t s, const LoopHeadArgs& a) {
+  if (a.features == nullptr || a.anchor_embedding == nullptr ||
+      a.input_weights == nullptr ||
+      a.input_bias == nullptr || a.horizon_weights == nullptr ||
+      a.horizon_bias == nullptr || a.output_weights == nullptr ||
+      a.output_bias == nullptr || a.hidden == nullptr || a.horizons == nullptr ||
+      (a.logits == nullptr) == (a.partials == nullptr) || a.classes < 2 ||
+      a.active_horizons < 1 || a.active_horizons > kLoopHeadHorizons)
+    throw std::runtime_error("inkling2 loop head: invalid arguments");
+  k_loop_head_input<<<128, 256, 0, s>>>(a.features, a.anchor_embedding,
+                                        a.input_weights, a.input_bias,
+                                        a.projected_features, a.hidden);
+  k_loop_head_horizon<<<dim3(128, a.active_horizons), 128, 0, s>>>(
+      a.hidden, a.horizon_weights, a.horizon_bias, a.horizons);
+  if (a.partials != nullptr)
+    k_loop_head_vocab_partial<<<(a.classes + kLoopHeadTile - 1) /
+                                    kLoopHeadTile, 128, 0, s>>>(
+        a.output_weights, a.output_bias, a.horizons, a.classes,
+        a.active_horizons, a.partials);
+  else
+    k_loop_head_vocab<<<(a.classes + 3) / 4, 128, 0, s>>>(
+        a.output_weights, a.output_bias, a.horizons, a.classes,
+        a.active_horizons, a.logits);
+  Chk("loop head");
+}
+void LoopHeadProjectFeatures(hipStream_t s, const float* features,
+                             const _Float16* weights, int rows, float* out) {
+  k_loop_head_project_features<<<dim3(kLoopHeadRank, rows), 256, 0, s>>>(
+      features, weights, out);
+  Chk("loop head feature projection");
+}
+void LoopHeadSelect(hipStream_t s, const LoopHeadArgs& a,
+                    const int* class_map, int* tokens, float* confidence) {
+  if (a.logits == nullptr || class_map == nullptr || tokens == nullptr ||
+      confidence == nullptr || a.classes < 2)
+    throw std::runtime_error("inkling2 loop head: invalid selection arguments");
+  k_loop_head_select<false><<<a.active_horizons, 256, 0, s>>>(
+      a.logits, nullptr, a.classes, a.classes, class_map, tokens, confidence);
+  Chk("loop head select");
+}
+
+void LoopHeadSelectPartial(hipStream_t s, const LoopHeadArgs& a,
+                           const int* class_map, int* tokens, float* confidence) {
+  const int width = (a.classes + kLoopHeadTile - 1) / kLoopHeadTile;
+  k_loop_head_select<true><<<a.active_horizons, 256, 0, s>>>(
+      nullptr, a.partials, a.classes, width, class_map, tokens, confidence);
+  Chk("loop head partial select");
 }
 
 }  // namespace gufo::models::inkling2::dsp
